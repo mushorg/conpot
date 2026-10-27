@@ -1,5 +1,6 @@
 Conpot (unreleased)
     * Corrected Modbus Function 17 framing; added per-unit device identifiers and opt-in shared CPU state
+    * S7 SZL 0x0011 returns all module identification records (incl. boot loader, hardware version) and SZL 0x0111 a single record; Read SZL responses carry the full 12-byte userdata parameters, so nmap s7-info identifies the honeypot instead of timing out
     * Added Beckhoff ADS/AMS TCP honeypot subset (#277)
     * ADS honeypot answers UDP/48899 Identify for TwinCAT broadcast search (#277)
     * Added DNP3/TCP outstation honeypot (#647)
