@@ -480,19 +480,16 @@ class S7(object):
             # data_error_code = ssl_chunk_header[0]
             # data_data_type = ssl_chunk_header[1]
             data_next_bytes = ssl_chunk_header[2]
-            data_ssl_id = ""
-            data_ssl_index = ""
-            # data_ssl_unknown = ""
+            item = chunk[4 : 4 + data_next_bytes]
 
-            if data_next_bytes > 0:
-                data_ssl_id = unpack("!H", chunk[4:6])[0]
-
-            if data_next_bytes > 1:
-                data_ssl_index = unpack("!H", chunk[6:8])[0]
-
-            if data_next_bytes > 2:
-                # data_ssl_unknown = chunk[8 : 4 + data_next_bytes]
-                pass
+            # SZL-ID needs 2 bytes and the index 2 more; a short item has no
+            # SZL-ID to dispatch on, and a missing index reads as 0.
+            if len(item) < 2:
+                chunk = chunk[4 + data_next_bytes :]
+                chunk_id += 1
+                continue
+            data_ssl_id = unpack("!H", item[:2])[0]
+            data_ssl_index = unpack("!H", item[2:4])[0] if len(item) >= 4 else 0
 
             # map request ssl to method
             if hasattr(self, "request_ssl_{0}".format(data_ssl_id)):
@@ -557,13 +554,23 @@ class S7(object):
         return None
 
     def _databus_text(self, key):
+        """Databus value as ASCII bytes, b"" when the key is missing.
+
+        Non-ASCII characters are replaced with "?" rather than raising, so a
+        template value can never drop the connection. DataBus.get_value
+        signals a missing key with an assert, which ``python -O`` strips, so
+        KeyError is caught as well.
+        """
         if not key:
             return b""
         try:
-            return str_to_bytes(self.data_bus.get_value(key))
-        except AssertionError, UnicodeEncodeError:
-            logger.warning("S7 SZL databus key %r is missing or not ASCII", key)
+            value = self.data_bus.get_value(key)
+        except AssertionError, KeyError:
+            logger.warning("S7 SZL databus key %r is missing", key)
             return b""
+        if isinstance(value, bytes):
+            return value
+        return str(value).encode("ascii", "replace")
 
     def _module_identification_response(self, szl_id, data_ssl_index, indexes):
         records = b""
@@ -606,7 +613,7 @@ class S7(object):
     # W#16#011C
     def request_ssl_28(self, data_ssl_index):
         # just for convenience
-        current_ssl = S7.ssl_lists["W#16#xy1C"]
+        current_ssl = S7.ssl_lists.get("W#16#xy1C", {})
         # initiate header for mass component block
         ssl_resp_data = pack(
             "!HHHH",
@@ -620,9 +627,7 @@ class S7(object):
         ssl_resp_data += pack(
             "!H24s8s",
             0x01,  # 1  WORD   ( Data Index )
-            str_to_bytes(
-                self.data_bus.get_value(current_ssl["W#16#0001"])
-            ),  # TODO: PADDING
+            self._databus_text(current_ssl.get("W#16#0001")),  # TODO: PADDING
             # 'System Name             ', # 12 WORDS  ( Name of automation system, padded with (0x00) )
             str_to_bytes(""),
         )  # 4  WORDS  ( RESERVED )
@@ -631,7 +636,7 @@ class S7(object):
         ssl_resp_data += pack(
             "!H24s8s",
             0x02,  # 1  WORD   ( Data Index )
-            str_to_bytes(self.data_bus.get_value(current_ssl["W#16#0002"])),
+            self._databus_text(current_ssl.get("W#16#0002")),
             # 12 WORDS  ( Name of component, padded with (0x00) )
             str_to_bytes(""),
         )  # 4  WORDS  ( RESERVED )
@@ -640,7 +645,7 @@ class S7(object):
         ssl_resp_data += pack(
             "!H32s",
             0x03,  # 1  WORD   ( Data Index )
-            str_to_bytes(self.data_bus.get_value(current_ssl["W#16#0003"])),
+            self._databus_text(current_ssl.get("W#16#0003")),
         )
         # 16 WORDS  ( Name of plant, padded with (0x00) )
 
@@ -648,9 +653,7 @@ class S7(object):
         ssl_resp_data += pack(
             "!H26s6s",
             0x04,  # 1  WORD   ( Data Index )
-            str_to_bytes(
-                self.data_bus.get_value(current_ssl["W#16#0004"])
-            ),  # 13 WORDS  ( CONSTANT )
+            self._databus_text(current_ssl.get("W#16#0004")),  # 13 WORDS  ( CONSTANT )
             str_to_bytes(""),
         )  # 3  WORDS  ( RESERVED )
 
@@ -658,7 +661,7 @@ class S7(object):
         ssl_resp_data += pack(
             "!H24s8s",
             0x05,  # 1  WORD   ( Data Index )
-            str_to_bytes(self.data_bus.get_value(current_ssl["W#16#0005"])),
+            self._databus_text(current_ssl.get("W#16#0005")),
             # 12 WORDS  ( Unique Serial Number )
             str_to_bytes(""),
         )  # 4  WORDS  ( RESERVED )
@@ -667,7 +670,7 @@ class S7(object):
         ssl_resp_data += pack(
             "!H32s",
             0x07,  # 1  WORD   ( Data Index )
-            str_to_bytes(self.data_bus.get_value(current_ssl["W#16#0007"])),
+            self._databus_text(current_ssl.get("W#16#0007")),
         )
         # 16 WORDS  ( CPU type name, padded wit (0x00) )
 
@@ -675,7 +678,7 @@ class S7(object):
         ssl_resp_data += pack(
             "!H20s6s2s4s",
             0x0A,  # 1  WORD   ( Data Index )
-            str_to_bytes(self.data_bus.get_value(current_ssl["W#16#000A"])),
+            self._databus_text(current_ssl.get("W#16#000A")),
             # 10 WORDS  ( OEM-Copyright Text, padded with (0x00) )
             str_to_bytes(
                 ""
@@ -688,7 +691,7 @@ class S7(object):
         ssl_resp_data += pack(
             "!H32s",
             0x0B,  # 1  WORD   ( Data Index )
-            str_to_bytes(self.data_bus.get_value(current_ssl["W#16#000B"])),
+            self._databus_text(current_ssl.get("W#16#000B")),
         )
         # 16 WORDS  ( Location String, padded with (0x00) )
 

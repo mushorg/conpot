@@ -291,6 +291,83 @@ class TestS7Server(unittest.TestCase):
         # Ausbg1 = 'V' + major, Ausbg2 = minor, patch (binary)
         self.assertEqual(record[24:28], b"V\x03\x02\x08")
 
+    def _szl_request(self, data):
+        """TPKT/COTP/S7 userdata Read SZL request with raw ``data``."""
+        params = bytes.fromhex("0001120411440100")
+        s7 = bytes.fromhex("32070000000000") + pack("!BH", 8, len(data))
+        payload = bytes.fromhex("02f080") + s7 + params + data
+        return pack("!BBH", 3, 0, 4 + len(payload)) + payload
+
+    def _handshaked_socket(self):
+        sock = socket.socket()
+        sock.settimeout(2)
+        sock.connect((self.server_host, self.server_port))
+        sock.sendall(bytes.fromhex("0300001611e00000001400c1020100c2020102c0010a"))
+        sock.recv(1024)
+        sock.sendall(
+            bytes.fromhex("0300001902f08032010000000000080000f0000001000101e0")
+        )
+        sock.recv(1024)
+        return sock
+
+    def test_short_szl_data_does_not_drop_connection(self):
+        """SZL data lengths 0-3 (missing id or index) must not crash the
+        handler; the connection stays usable for a valid request after."""
+        cases = [
+            bytes.fromhex("ff090000"),
+            bytes.fromhex("ff09000101"),
+            bytes.fromhex("ff0900020011"),
+            bytes.fromhex("ff090003001100"),
+            bytes.fromhex("ff090004"),  # declares 4 bytes, sends none
+        ]
+        for data in cases:
+            with self.subTest(data=data.hex()):
+                sock = self._handshaked_socket()
+                sock.sendall(self._szl_request(data))
+                self.assertTrue(sock.recv(1024))
+                sock.sendall(self._szl_request(bytes.fromhex("ff09000400110001")))
+                reply = sock.recv(1024)
+                sock.close()
+                self.assertGreater(len(reply), 100)
+
+    def test_szl_0011_without_index_uses_index_0(self):
+        """A 2-byte SZL item (id, no index) reads as index 0."""
+        sock = self._handshaked_socket()
+        sock.sendall(self._szl_request(bytes.fromhex("ff0900020011")))
+        reply = sock.recv(1024)
+        sock.close()
+        data = reply[7 + 10 + 12 :]
+        szl_id, index, _, count = unpack("!HHHH", data[4:12])
+        self.assertEqual((szl_id, index, count), (0x0011, 0, 4))
+
+    def test_szl_001c_non_ascii_value_does_not_drop_connection(self):
+        """A non-ASCII databus value (e.g. a plant name with an umlaut) must
+        not crash 0x001C; it is sent with the character replaced."""
+        import conpot.core as conpot_core
+
+        databus = conpot_core.get_databus()
+        saved = databus.get_value("FacilityName")
+        databus.set_value("FacilityName", "Wasserwerk M\u00fcller")
+        try:
+            sock = self._handshaked_socket()
+            sock.sendall(self._szl_request(bytes.fromhex("ff090004001c0001")))
+            reply = sock.recv(1024)
+            sock.close()
+        finally:
+            databus.set_value("FacilityName", saved)
+        self.assertIn(b"Wasserwerk M?ller", reply)
+
+    def test_databus_text_handles_missing_key_without_assert(self):
+        """Under python -O DataBus.get_value raises KeyError, not AssertionError."""
+        s7 = S7()
+
+        class Bus:
+            def get_value(self, key):
+                raise KeyError(key)
+
+        s7.data_bus = Bus()
+        self.assertEqual(s7._databus_text("no_such_key"), b"")
+
     def test_read_write_db_via_databus(self):
         """Read/Write VAR on DB1 must use the databus-backed bytearray (issue #524)."""
         import conpot.core as conpot_core
