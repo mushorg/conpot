@@ -103,17 +103,30 @@ class LogWorker(object):
         if self.public_ip:
             event["public_ip"] = self.public_ip
 
-        if self.friends_feeder:
-            self.friends_feeder.log(json.dumps(event, default=json_default))
-
-        if self.sqlite_logger:
-            self.sqlite_logger.log(event)
-
-        if self.syslog_client:
-            self.syslog_client.log(event)
-
-        if self.json_logger:
-            self.json_logger.log(event)
+        sinks = (
+            (
+                "hpfriends",
+                self.friends_feeder,
+                lambda s: s.log(json.dumps(event, default=json_default)),
+            ),
+            ("sqlite", self.sqlite_logger, lambda s: s.log(event)),
+            ("syslog", self.syslog_client, lambda s: s.log(event)),
+            ("json", self.json_logger, lambda s: s.log(event)),
+        )
+        # Events carry attacker-controlled data. A sink that cannot handle one
+        # event must not stop the other sinks or the LogWorker itself.
+        for name, sink, write in sinks:
+            if not sink:
+                continue
+            try:
+                write(sink)
+            except Exception:
+                logger.exception(
+                    "%s logger failed to write %s event for session %s",
+                    name,
+                    event.get("protocol"),
+                    event.get("session_id"),
+                )
 
     async def start(self):
         """Async consumer loop (supervisor TaskGroup entrypoint)."""
@@ -128,9 +141,12 @@ class LogWorker(object):
                 event["sensorid"] = self.sensorid
                 event["template"] = self.template_name
                 event["conpot_version"] = conpot.__version__
-                await asyncio.get_running_loop().run_in_executor(
-                    None, self._dispatch, event
-                )
+                try:
+                    await asyncio.get_running_loop().run_in_executor(
+                        None, self._dispatch, event
+                    )
+                except Exception:
+                    logger.exception("Failed to dispatch log event")
 
     def stop(self):
         self.enabled = False

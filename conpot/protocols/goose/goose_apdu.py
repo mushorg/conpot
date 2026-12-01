@@ -196,6 +196,23 @@ def encode_goose_apdu(
     return encoded
 
 
+INT32U_MAX = 2**32 - 1
+INT64_MIN = -(2**63)
+INT64_MAX = 2**63 - 1
+
+
+def _bounded_int(value, name: str, low: int, high: int) -> int:
+    """Convert a decoded BER INTEGER; raise ValueError outside [low, high].
+
+    BER integers have no size limit. Values from untrusted clients must stay
+    within the IEC 61850 type range before they go into session events.
+    """
+    result = int(value)
+    if not low <= result <= high:
+        raise ValueError(f"GOOSE {name} out of range")
+    return result
+
+
 def _decode_all_data(all_data_comp) -> list[Any]:
     values: list[Any] = []
     if all_data_comp is None:
@@ -206,7 +223,11 @@ def _decode_all_data(all_data_comp) -> list[Any]:
         if name == "boolean":
             values.append(bool(item.getComponent()))
         elif name == "integer":
-            values.append(int(item.getComponent()))
+            values.append(
+                _bounded_int(
+                    item.getComponent(), "allData integer", INT64_MIN, INT64_MAX
+                )
+            )
         else:
             values.append(None)
     return values
@@ -229,19 +250,22 @@ def decode_goose_apdu(data: bytes) -> dict[str, Any]:
     if pdu.getComponentByName("goID") is not None:
         go_id = str(pdu.getComponentByName("goID"))
 
+    def int32u(field):
+        return _bounded_int(pdu.getComponentByName(field), field, 0, INT32U_MAX)
+
     t_raw = bytes(pdu.getComponentByName("t"))
     all_data = _decode_all_data(pdu.getComponentByName("allData"))
     return {
         "gocb_ref": str(pdu.getComponentByName("gocbRef")),
-        "time_allowed_to_live": int(pdu.getComponentByName("timeAllowedtoLive")),
+        "time_allowed_to_live": int32u("timeAllowedtoLive"),
         "dat_set": str(pdu.getComponentByName("datSet")),
         "go_id": go_id,
         "t": t_raw,
-        "st_num": int(pdu.getComponentByName("stNum")),
-        "sq_num": int(pdu.getComponentByName("sqNum")),
+        "st_num": int32u("stNum"),
+        "sq_num": int32u("sqNum"),
         "test": bool(pdu.getComponentByName("test")),
-        "conf_rev": int(pdu.getComponentByName("confRev")),
+        "conf_rev": int32u("confRev"),
         "nds_com": bool(pdu.getComponentByName("ndsCom")),
-        "num_dat_set_entries": int(pdu.getComponentByName("numDatSetEntries")),
+        "num_dat_set_entries": int32u("numDatSetEntries"),
         "all_data": all_data,
     }

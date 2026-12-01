@@ -6,10 +6,12 @@
 # of the License, or (at your option) any later version.
 
 import asyncio
+import json
 from unittest import mock
 
 import conpot
 from conpot.core.log_worker import LogWorker
+from conpot.core.loggers.json_log import JsonLogger
 
 
 def _config(sensorid="default"):
@@ -69,3 +71,68 @@ def test_log_worker_template_name_none_without_directory():
         template_directory=None,
     )
     assert worker.template_name is None
+
+
+def _worker():
+    session_manager = mock.Mock()
+    session_manager.log_queue = asyncio.Queue()
+    return LogWorker(
+        _config(),
+        template=None,
+        session_manager=session_manager,
+        public_ip=None,
+        template_directory=None,
+    )
+
+
+def test_dispatch_continues_after_sink_failure():
+    """A failing sink must not stop the other sinks."""
+    worker = _worker()
+    worker.friends_feeder = mock.Mock()
+    worker.friends_feeder.log.side_effect = RuntimeError("hpfeeds down")
+    worker.sqlite_logger = mock.Mock()
+    worker.sqlite_logger.log.side_effect = ValueError("bad event")
+    worker.syslog_client = mock.Mock()
+    worker.json_logger = mock.Mock()
+
+    event = {"session_id": "abc", "protocol": "goose"}
+    worker._dispatch(event)
+
+    worker.friends_feeder.log.assert_called_once()
+    worker.sqlite_logger.log.assert_called_once_with(event)
+    worker.syslog_client.log.assert_called_once_with(event)
+    worker.json_logger.log.assert_called_once_with(event)
+
+
+def test_start_survives_unserialisable_event(tmp_path):
+    """An event that no sink can serialise must not end the consumer loop."""
+    filename = tmp_path / "conpot.json"
+    worker = _worker()
+    worker.json_logger = JsonLogger(str(filename))
+    # The idle tick after stop() needs a real config; not under test here.
+    worker._process_sessions = lambda: None
+    # More digits than sys.get_int_max_str_digits(): json.dumps raises.
+    bad = {"session_id": "bad", "protocol": "goose", "request": {"n": 10**5000}}
+    good = {"session_id": "good", "protocol": "goose", "request": {"n": 1}}
+
+    async def run():
+        task = asyncio.create_task(worker.start())
+        await worker.log_queue.put(bad)
+        await worker.log_queue.put(good)
+        for _ in range(100):
+            if filename.exists() and filename.read_text():
+                break
+            await asyncio.sleep(0.02)
+        assert not task.done()
+        worker.stop()
+        await asyncio.wait_for(task, timeout=5)
+
+    try:
+        asyncio.run(run())
+    finally:
+        worker.json_logger.fileHandle.close()
+
+    # The bad event leaves no partial line; the good event follows it.
+    lines = filename.read_text().splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["session_id"] == "good"

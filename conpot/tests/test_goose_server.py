@@ -75,6 +75,42 @@ class TestGooseCodec(unittest.TestCase):
         self.assertEqual(framed["spdu_number"], 11)
         self.assertEqual(decode_goose_apdu(framed["goose_apdu"])["go_id"], "GOOSE1")
 
+    def _apdu(self, **overrides):
+        fields = {
+            "gocb_ref": "IED1/LLN0$GO$gcb01",
+            "time_allowed_to_live": 5000,
+            "dat_set": "IED1/LLN0$dataset1",
+            "go_id": "GOOSE1",
+            "st_num": 1,
+            "sq_num": 1,
+            "conf_rev": 1,
+            "all_data": [],
+        }
+        fields.update(overrides)
+        return encode_goose_apdu(**fields)
+
+    def test_int32u_header_fields_accept_full_range(self):
+        decoded = decode_goose_apdu(
+            self._apdu(st_num=2**32 - 1, sq_num=0, conf_rev=2**32 - 1)
+        )
+        self.assertEqual(decoded["st_num"], 2**32 - 1)
+        self.assertEqual(decoded["sq_num"], 0)
+
+    def test_out_of_range_header_fields_rejected(self):
+        for field in ("st_num", "sq_num", "conf_rev", "time_allowed_to_live"):
+            for value in (-1, 2**32, 10**5000):
+                with self.subTest(field=field, value_bits=int(value).bit_length()):
+                    with self.assertRaises(ValueError):
+                        decode_goose_apdu(self._apdu(**{field: value}))
+
+    def test_out_of_range_all_data_integer_rejected(self):
+        decoded = decode_goose_apdu(self._apdu(all_data=[-(2**63), 2**63 - 1]))
+        self.assertEqual(decoded["all_data"], [-(2**63), 2**63 - 1])
+        for value in (-(2**63) - 1, 2**63, 10**5000):
+            with self.subTest(value_bits=int(value).bit_length()):
+                with self.assertRaises(ValueError):
+                    decode_goose_apdu(self._apdu(all_data=[value]))
+
 
 @pytest.mark.usefixtures("goose_server")
 class TestGooseServer(unittest.TestCase):

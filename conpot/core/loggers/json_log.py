@@ -37,6 +37,8 @@ class JsonLogger(object):
             event = dict(event)
             event["public_ip"] = self.public_ip
 
-        json.dump(event, self.fileHandle, default=json_default)
-        self.fileHandle.write("\n")
+        # Serialise first: json.dump writes in chunks and leaves a partial
+        # line in the file if serialisation fails part-way.
+        line = json.dumps(event, default=json_default)
+        self.fileHandle.write(line + "\n")
         self.fileHandle.flush()
