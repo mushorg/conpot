@@ -172,6 +172,13 @@ class CommandResponder(object):
     def stop(self):
         if self._stop is not None:
             self._stop.set()
+        for app in (
+            self.resp_app_get,
+            self.resp_app_set,
+            self.resp_app_next,
+            self.resp_app_bulk,
+        ):
+            app.cancel_pending()
         try:
             self.snmpEngine.transport_dispatcher.close_dispatcher()
         except Exception:
