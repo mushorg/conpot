@@ -137,7 +137,7 @@ class conpot_extension(object):
             except Exception:
                 dest_port = self.port
         session = conpot_core.get_session(
-            "snmp", addr[0], addr[1], get_interface_ip(addr[0]), dest_port
+            "snmp", addr[0], addr[1], lambda: get_interface_ip(addr[0]), dest_port
         )
         req_oid = req_varBinds[0][0]
         req_val = req_varBinds[0][1]
