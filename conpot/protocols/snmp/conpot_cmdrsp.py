@@ -1,6 +1,6 @@
+import asyncio
 import logging
 import random
-import time
 
 from pysnmp.entity.rfc3413 import cmdrsp
 from pysnmp.proto import error
@@ -17,7 +17,98 @@ def _tarpit_active(tarpit):
     return bool(tarpit) and tarpit != "0;0"
 
 
+# Upper bound of tarpitted requests waiting for their reply, per responder.
+MAX_PENDING_TARPIT = 256
+
+# PySNMP dispatcher execution point read by the access check (verify_access).
+_RECEIVE_EXECPOINT = "rfc3412.receiveMessage:request"
+
+
 class conpot_extension(object):
+    # Command name used in log messages, set by each responder.
+    snmp_command = ""
+
+    def __init__(self):
+        self._tarpit_pending = set()
+
+    def process_pdu(self, snmpEngine, *args):
+        """Apply evasion and tarpit, then hand the PDU to PySNMP.
+
+        The tarpit delay must not block the event loop, so the whole PySNMP
+        request processing is scheduled with ``loop.call_later``. PySNMP
+        keeps the request state until ``process_pdu`` has run. The access
+        check needs the dispatcher's execution context, which PySNMP clears
+        when this call returns, so it is saved here and restored later.
+        """
+        stateReference = args[-1]
+        addr, snmp_version = self._getStateInfo(snmpEngine, stateReference)
+
+        evasion_state = self.databus_mediator.update_evasion_table(addr)
+        if self.check_evasive(
+            evasion_state,
+            self.threshold,
+            addr,
+            str(snmp_version) + " " + self.snmp_command,
+        ):
+            return None
+
+        seconds = 0.0
+        if _tarpit_active(self.tarpit):
+            seconds = self._tarpit_seconds(self.tarpit)
+        if seconds <= 0:
+            cmdrsp.CommandResponderBase.process_pdu(self, snmpEngine, *args)
+            return None
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            cmdrsp.CommandResponderBase.process_pdu(self, snmpEngine, *args)
+            return None
+
+        if len(self._tarpit_pending) >= MAX_PENDING_TARPIT:
+            logger.warning(
+                "SNMPv%s %s: tarpit queue full, dropping request from %s.",
+                snmp_version,
+                self.snmp_command,
+                addr,
+            )
+            return None
+
+        observer = snmpEngine.observer
+        try:
+            exec_ctx = observer.get_execution_context(_RECEIVE_EXECPOINT)
+        except KeyError:
+            exec_ctx = None
+        handle = None
+
+        def _run():
+            self._tarpit_pending.discard(handle)
+            if exec_ctx is not None:
+                observer.store_execution_context(
+                    snmpEngine, _RECEIVE_EXECPOINT, exec_ctx
+                )
+            try:
+                cmdrsp.CommandResponderBase.process_pdu(self, snmpEngine, *args)
+            except Exception:
+                logger.exception(
+                    "SNMPv%s %s: delayed request from %s failed.",
+                    snmp_version,
+                    self.snmp_command,
+                    addr,
+                )
+            finally:
+                if exec_ctx is not None:
+                    observer.clear_execution_context(snmpEngine, _RECEIVE_EXECPOINT)
+
+        handle = loop.call_later(seconds, _run)
+        self._tarpit_pending.add(handle)
+        return None
+
+    def cancel_pending(self):
+        for handle in self._tarpit_pending:
+            handle.cancel()
+        self._tarpit_pending.clear()
+
     def _getStateInfo(self, snmpEngine, stateReference):
         state_dict = None
         for _, v in list(snmpEngine.message_processing_subsystems.items()):
@@ -72,14 +163,6 @@ class conpot_extension(object):
             return float(lbound)
         return random.uniform(float(lbound), float(ubound))
 
-    def do_tarpit(self, delay):
-        seconds = self._tarpit_seconds(delay)
-        if seconds <= 0:
-            return
-        # PySNMP invokes this from a sync callback. send_varbinds must run
-        # before the callback returns or request state is dropped.
-        time.sleep(seconds)
-
     def check_evasive(self, state, threshold, addr, cmd):
         state_individual, state_overall = state
         threshold_individual, _, threshold_overall = threshold.partition(";")
@@ -108,7 +191,9 @@ class conpot_extension(object):
         return False
 
 
-class c_GetCommandResponder(cmdrsp.GetCommandResponder, conpot_extension):
+class c_GetCommandResponder(conpot_extension, cmdrsp.GetCommandResponder):
+    snmp_command = "Get"
+
     def __init__(self, snmpEngine, snmpContext, databus_mediator, host, port):
         self.databus_mediator = databus_mediator
         self.tarpit = "0;0"
@@ -124,12 +209,6 @@ class c_GetCommandResponder(cmdrsp.GetCommandResponder, conpot_extension):
         var_binds = v2c.apiPDU.get_varbinds(PDU)
         addr, snmp_version = self._getStateInfo(snmpEngine, stateReference)
 
-        evasion_state = self.databus_mediator.update_evasion_table(addr)
-        if self.check_evasive(
-            evasion_state, self.threshold, addr, str(snmp_version) + " Get"
-        ):
-            return None
-
         ctx = dict(snmpEngine=snmpEngine, acFun=self.verify_access, cbCtx=self.cbCtx)
         rsp_var_binds = None
         try:
@@ -143,14 +222,13 @@ class c_GetCommandResponder(cmdrsp.GetCommandResponder, conpot_extension):
         finally:
             self.log(snmp_version, "Get", addr, var_binds, rsp_var_binds)
 
-        if _tarpit_active(self.tarpit):
-            self.do_tarpit(self.tarpit)
-
         self.send_varbinds(snmpEngine, stateReference, 0, 0, rsp_var_binds)
         self.release_state_information(stateReference)
 
 
-class c_NextCommandResponder(cmdrsp.NextCommandResponder, conpot_extension):
+class c_NextCommandResponder(conpot_extension, cmdrsp.NextCommandResponder):
+    snmp_command = "GetNext"
+
     def __init__(self, snmpEngine, snmpContext, databus_mediator, host, port):
         self.databus_mediator = databus_mediator
         self.tarpit = "0;0"
@@ -166,12 +244,6 @@ class c_NextCommandResponder(cmdrsp.NextCommandResponder, conpot_extension):
         var_binds = list(v2c.apiPDU.get_varbinds(PDU))
         addr, snmp_version = self._getStateInfo(snmpEngine, stateReference)
 
-        evasion_state = self.databus_mediator.update_evasion_table(addr)
-        if self.check_evasive(
-            evasion_state, self.threshold, addr, str(snmp_version) + " GetNext"
-        ):
-            return None
-
         ctx = dict(snmpEngine=snmpEngine, acFun=self.verify_access, cbCtx=self.cbCtx)
         rsp_var_binds = None
         try:
@@ -183,9 +255,6 @@ class c_NextCommandResponder(cmdrsp.NextCommandResponder, conpot_extension):
                 )
                 if response:
                     rsp_var_binds = [(tuple(rsp_var_binds[0][0]), response)]
-
-                if _tarpit_active(self.tarpit):
-                    self.do_tarpit(self.tarpit)
 
                 try:
                     self.send_varbinds(snmpEngine, stateReference, 0, 0, rsp_var_binds)
@@ -200,7 +269,9 @@ class c_NextCommandResponder(cmdrsp.NextCommandResponder, conpot_extension):
         self.release_state_information(stateReference)
 
 
-class c_BulkCommandResponder(cmdrsp.BulkCommandResponder, conpot_extension):
+class c_BulkCommandResponder(conpot_extension, cmdrsp.BulkCommandResponder):
+    snmp_command = "Bulk"
+
     def __init__(self, snmpEngine, snmpContext, databus_mediator, host, port):
         self.databus_mediator = databus_mediator
         self.tarpit = "0;0"
@@ -221,12 +292,6 @@ class c_BulkCommandResponder(cmdrsp.BulkCommandResponder, conpot_extension):
 
         req_var_binds = v2c.apiPDU.get_varbinds(PDU)
         addr, snmp_version = self._getStateInfo(snmpEngine, stateReference)
-
-        evasion_state = self.databus_mediator.update_evasion_table(addr)
-        if self.check_evasive(
-            evasion_state, self.threshold, addr, str(snmp_version) + " Bulk"
-        ):
-            return None
 
         N = min(int(non_repeaters), len(req_var_binds))
         M = int(max_repetitions)
@@ -255,9 +320,6 @@ class c_BulkCommandResponder(cmdrsp.BulkCommandResponder, conpot_extension):
         finally:
             self.log(snmp_version, "Bulk", addr, var_binds, rsp_var_binds)
 
-        if _tarpit_active(self.tarpit):
-            self.do_tarpit(self.tarpit)
-
         if len(rsp_var_binds):
             self.send_varbinds(snmpEngine, stateReference, 0, 0, rsp_var_binds)
             self.release_state_information(stateReference)
@@ -265,7 +327,9 @@ class c_BulkCommandResponder(cmdrsp.BulkCommandResponder, conpot_extension):
             raise pysnmp.smi.error.SmiError()
 
 
-class c_SetCommandResponder(cmdrsp.SetCommandResponder, conpot_extension):
+class c_SetCommandResponder(conpot_extension, cmdrsp.SetCommandResponder):
+    snmp_command = "Set"
+
     def __init__(self, snmpEngine, snmpContext, databus_mediator, host, port):
         self.databus_mediator = databus_mediator
         self.tarpit = "0;0"
@@ -281,15 +345,7 @@ class c_SetCommandResponder(cmdrsp.SetCommandResponder, conpot_extension):
         var_binds = v2c.apiPDU.get_varbinds(PDU)
         addr, snmp_version = self._getStateInfo(snmpEngine, stateReference)
 
-        evasion_state = self.databus_mediator.update_evasion_table(addr)
-        if self.check_evasive(
-            evasion_state, self.threshold, addr, str(snmp_version) + " Set"
-        ):
-            return None
-
         rsp_var_binds = None
-        if _tarpit_active(self.tarpit):
-            self.do_tarpit(self.tarpit)
 
         ctx = dict(snmpEngine=snmpEngine, acFun=self.verify_access, cbCtx=self.cbCtx)
         instrum_error = None

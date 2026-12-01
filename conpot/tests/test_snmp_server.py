@@ -15,10 +15,13 @@
 # Foundation, Inc.,
 # 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
+import asyncio
 import shutil
 import socket
 import struct
 import tempfile
+import threading
+import time
 import unittest
 from collections import namedtuple
 
@@ -67,6 +70,35 @@ class TestSNMPServer(unittest.TestCase):
         client.set_command(oid, callback=self.mock_callback)
         databus = conpot_core.get_databus()
         self.assertEqual("TESTVALUE", databus.get_value("sysLocation"))
+
+    def test_tarpit_does_not_block_event_loop(self):
+        """
+        Objective: The tarpit delays the reply without blocking the event loop
+        """
+        self.snmp_server.cmd_responder.resp_app_get.tarpit = "1.0;1.0"
+        client = snmp_client.SNMPClient(self.host, self.port)
+        oid = ((1, 3, 6, 1, 2, 1, 1, 1, 0), None)
+
+        start = time.monotonic()
+        worker = threading.Thread(
+            target=client.get_command,
+            args=(oid,),
+            kwargs={"callback": self.mock_callback},
+        )
+        worker.start()
+        time.sleep(0.4)
+
+        # The GET is now waiting in the tarpit; the server loop must still run.
+        probe_start = time.monotonic()
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0), self.handle._loop).result(
+            timeout=5
+        )
+        self.assertLess(time.monotonic() - probe_start, 0.5)
+
+        worker.join(timeout=15)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual("Siemens, SIMATIC, S7-200", self.result)
+        self.assertGreaterEqual(time.monotonic() - start, 1.0)
 
     def test_sys_object_id_is_not_pysnmp(self):
         """
