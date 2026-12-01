@@ -12,11 +12,28 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import socket
 from types import SimpleNamespace
 
 logger = logging.getLogger(__name__)
+
+# accept() errnos caused by resource exhaustion (descriptors, buffers, memory).
+# Back off and retry, like asyncio's own _accept_connection does for
+# start_server listeners, instead of letting the accept loop die (#699).
+_ACCEPT_RESOURCE_ERRNOS = frozenset(
+    {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM}
+)
+# Seconds to wait before accept() is tried again after an error.
+ACCEPT_RETRY_DELAY = 1.0
+# Default cap on open client connections per serve_tcp_sync_handler listener.
+# Connections waiting for an executor worker hold a descriptor, but their
+# handler timeout does not start until a worker runs them, so idle clients
+# could otherwise exhaust descriptors for the whole process (#699).
+DEFAULT_MAX_CONNECTIONS = 64
+# Minimum seconds between "connection limit reached" warnings per listener.
+_LIMIT_WARNING_INTERVAL = 60.0
 
 
 def _set_listener_addrs(server_obj, host: str, port: int) -> None:
@@ -43,18 +60,25 @@ async def serve_tcp_sync_handler(
     ready_event: asyncio.Event | None = None,
     name: str = "TCPServer",
     ssl_context=None,
+    max_connections: int = DEFAULT_MAX_CONNECTIONS,
 ):
     """Accept TCP connections and run handler_obj.handle(sock, addr) in an executor.
 
     Client sockets are accepted via ``sock_accept`` and handed exclusively to the
     worker thread (no StreamReader/Writer). Sharing an asyncio transport socket
     with a sync ``recv``/``send`` loop races and resets connections under load.
+
+    At most ``max_connections`` clients are open at once. When the limit is
+    reached, the listener stops calling ``accept()`` and new clients wait in the
+    kernel listen backlog, where they hold no descriptor in this process.
     """
     if ssl_context is not None:
         raise NotImplementedError(
             "ssl_context is not supported with sock_accept handoff; "
             "use an asyncio TLS protocol server instead"
         )
+    if max_connections < 1:
+        raise ValueError("max_connections must be at least 1")
 
     loop = asyncio.get_running_loop()
 
@@ -71,6 +95,8 @@ async def serve_tcp_sync_handler(
         ready_event.set()
 
     client_tasks: set[asyncio.Task] = set()
+    # One slot per open client connection, taken before accept().
+    slots = asyncio.Semaphore(max_connections)
 
     async def _run_handler(conn: socket.socket, peer) -> None:
         # Blocking recv/send/timeouts belong in the worker thread.
@@ -82,27 +108,83 @@ async def serve_tcp_sync_handler(
             logger.info("%s connection closed by %s: %s", name, peer, exc)
         except Exception:
             logger.exception("%s connection handler crashed for %s", name, peer)
-        finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
+
+    def _client_done(task: asyncio.Task, conn: socket.socket) -> None:
+        # Close and free the slot here, not in _run_handler: this callback also
+        # runs if the task was cancelled before _run_handler started.
+        client_tasks.discard(task)
+        try:
+            conn.close()
+        except Exception:
+            pass
+        slots.release()
 
     async def _accept_loop() -> None:
+        # Nothing awaits this task until shutdown, so it must never die on a
+        # recoverable error: the listener would stay bound but stop accepting.
+        last_limit_warning = None
         while not stop_event.is_set():
+            if slots.locked():
+                now = loop.time()
+                if (
+                    last_limit_warning is None
+                    or now - last_limit_warning >= _LIMIT_WARNING_INTERVAL
+                ):
+                    last_limit_warning = now
+                    logger.warning(
+                        "%s reached %d open connections; "
+                        "new clients wait in the listen backlog",
+                        name,
+                        max_connections,
+                    )
+            await slots.acquire()
             try:
-                conn, peer = await asyncio.wait_for(
-                    loop.sock_accept(listen_sock), timeout=0.5
-                )
-            except asyncio.TimeoutError:
-                continue
-            except OSError:
-                if stop_event.is_set():
-                    break
+                started = await _accept_one()
+            except BaseException:
+                slots.release()
                 raise
-            task = asyncio.create_task(_run_handler(conn, peer), name=f"{name}-client")
-            client_tasks.add(task)
-            task.add_done_callback(client_tasks.discard)
+            if not started:
+                slots.release()
+
+    async def _accept_one() -> bool:
+        """Accept one client and start its handler task.
+
+        Return True if a task now owns the connection slot.
+        """
+        try:
+            conn, peer = await asyncio.wait_for(
+                loop.sock_accept(listen_sock), timeout=0.5
+            )
+        except asyncio.TimeoutError:
+            return False
+        except ConnectionAbortedError:
+            # Peer gave up before accept(); nothing to serve.
+            return False
+        except OSError as exc:
+            if stop_event.is_set():
+                return False
+            if exc.errno in _ACCEPT_RESOURCE_ERRNOS:
+                logger.warning(
+                    "%s accept() out of system resources (%s); " "retrying in %.1fs",
+                    name,
+                    exc,
+                    ACCEPT_RETRY_DELAY,
+                )
+            else:
+                logger.exception(
+                    "%s accept() failed; retrying in %.1fs",
+                    name,
+                    ACCEPT_RETRY_DELAY,
+                )
+            await asyncio.sleep(ACCEPT_RETRY_DELAY)
+            return False
+        except Exception:
+            logger.exception("%s accept loop crashed; listener is dead", name)
+            raise
+        task = asyncio.create_task(_run_handler(conn, peer), name=f"{name}-client")
+        client_tasks.add(task)
+        task.add_done_callback(lambda t: _client_done(t, conn))
+        return True
 
     accept_task = asyncio.create_task(_accept_loop(), name=f"{name}-accept")
     try:
@@ -114,10 +196,9 @@ async def serve_tcp_sync_handler(
         except OSError:
             pass
         accept_task.cancel()
-        try:
-            await accept_task
-        except asyncio.CancelledError:
-            pass
+        # A failed accept loop already logged its error; do not let it skip
+        # client cleanup below.
+        await asyncio.gather(accept_task, return_exceptions=True)
         for task in list(client_tasks):
             task.cancel()
         if client_tasks:
