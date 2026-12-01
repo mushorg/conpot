@@ -9,9 +9,6 @@ import asyncio
 import json
 import logging
 import os
-import time
-
-from datetime import datetime, timezone
 
 import configparser
 
@@ -26,6 +23,9 @@ logger = logging.getLogger(__name__)
 
 
 class LogWorker(object):
+    # Seconds between idle-session sweeps.
+    PRUNE_INTERVAL = 2.0
+
     def __init__(
         self, config, template, session_manager, public_ip, template_directory=None
     ):
@@ -80,24 +80,11 @@ class LogWorker(object):
         self._stop = asyncio.Event()
 
     def _process_sessions(self):
-        sessions = self.session_manager._sessions
         try:
             session_timeout = self.config.get("session", "timeout")
         except configparser.NoSectionError, configparser.NoOptionError:
             session_timeout = 5
-        for session in list(sessions):
-            if len(session.data) > 0:
-                sec_last_event = max(session.data) / 1000
-            else:
-                sec_last_event = 0
-            sec_session_start = session.timestamp.timestamp()
-            sec_now = datetime.now(timezone.utc).timestamp()
-            if (sec_now - (sec_session_start + sec_last_event)) >= float(
-                session_timeout
-            ):
-                logger.info("Session timed out: %s", session.id)
-                session.set_ended()
-                sessions.remove(session)
+        self.session_manager.prune_sessions(float(session_timeout))
 
     def _dispatch(self, event):
         if self.public_ip:
@@ -132,21 +119,27 @@ class LogWorker(object):
         """Async consumer loop (supervisor TaskGroup entrypoint)."""
         self.enabled = True
         self._stop.clear()
+        loop = asyncio.get_running_loop()
+        next_prune = loop.time() + self.PRUNE_INTERVAL
         while self.enabled and not self._stop.is_set():
-            try:
-                event = await asyncio.wait_for(self.log_queue.get(), timeout=2.0)
-            except asyncio.TimeoutError:
+            # Prune on a fixed schedule. Waiting for an idle queue would let
+            # any steady trickle of events stop pruning forever.
+            if loop.time() >= next_prune:
                 self._process_sessions()
-            else:
-                event["sensorid"] = self.sensorid
-                event["template"] = self.template_name
-                event["conpot_version"] = conpot.__version__
-                try:
-                    await asyncio.get_running_loop().run_in_executor(
-                        None, self._dispatch, event
-                    )
-                except Exception:
-                    logger.exception("Failed to dispatch log event")
+                next_prune = loop.time() + self.PRUNE_INTERVAL
+            try:
+                event = await asyncio.wait_for(
+                    self.log_queue.get(), timeout=max(0, next_prune - loop.time())
+                )
+            except asyncio.TimeoutError:
+                continue
+            event["sensorid"] = self.sensorid
+            event["template"] = self.template_name
+            event["conpot_version"] = conpot.__version__
+            try:
+                await loop.run_in_executor(None, self._dispatch, event)
+            except Exception:
+                logger.exception("Failed to dispatch log event")
 
     def stop(self):
         self.enabled = False

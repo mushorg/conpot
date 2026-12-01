@@ -136,3 +136,24 @@ def test_start_survives_unserialisable_event(tmp_path):
     lines = filename.read_text().splitlines()
     assert len(lines) == 1
     assert json.loads(lines[0])["session_id"] == "good"
+
+
+def test_start_prunes_sessions_while_events_keep_arriving():
+    """Pruning must not depend on the log queue going idle."""
+    worker = _worker()
+    worker.PRUNE_INTERVAL = 0.05
+    sweeps = []
+    worker._process_sessions = lambda: sweeps.append(1)
+
+    async def run():
+        task = asyncio.create_task(worker.start())
+        # Keep the queue busy: one event every 10 ms, far below the old
+        # two-second idle threshold.
+        for i in range(40):
+            await worker.log_queue.put({"session_id": str(i), "protocol": "x"})
+            await asyncio.sleep(0.01)
+        worker.stop()
+        await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(run())
+    assert len(sweeps) >= 3

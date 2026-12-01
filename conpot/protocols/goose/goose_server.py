@@ -84,7 +84,7 @@ class GooseServer(object):
             "goose",
             address[0],
             address[1],
-            get_interface_ip(address[0]),
+            lambda: get_interface_ip(address[0]),
             self.server.server_port,
         )
         logger.info(

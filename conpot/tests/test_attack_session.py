@@ -145,7 +145,7 @@ def test_log_event_lifts_known_fields():
 
 
 @freeze_time("2000-01-01", auto_tick_seconds=2)
-def test_dump_collects_events():
+def test_dump_counts_events():
     protocol = "testing"
     source_ip = "1.2.3.4"
     source_port = 11
@@ -173,8 +173,10 @@ def test_dump_collects_events():
 
     assert dump["protocol"] == protocol
     assert dump["session_id"] == str(session.id)
-    assert list(dump["data"].keys()) == [2000, 4000, 6000]
-    assert [v["data"] for v in dump["data"].values()] == [event_1, event_2, event_1]
+    assert dump["event_count"] == 3
+    # Events go to the log queue only; the session keeps no history.
+    assert "data" not in dump
+    assert [e["data"] for e in log_queue.events] == [event_1, event_2, event_1]
 
     assert dump["src_ip"] == source_ip
     assert dump["src_port"] == source_port

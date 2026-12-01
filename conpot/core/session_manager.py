@@ -7,14 +7,25 @@
 # of the License, or (at your option) any later version.
 
 import asyncio
+import logging
+import time
+
+from collections import OrderedDict
 
 from conpot.core.attack_session import AttackSession
+
+logger = logging.getLogger(__name__)
 
 
 # one instance only
 class SessionManager:
+    # Upper bound on live sessions. Sources are spoofable for UDP protocols,
+    # so without a cap an attacker controls how much memory the store uses.
+    MAX_SESSIONS = 10000
+
     def __init__(self):
-        self._sessions = []
+        # (protocol, source_ip) -> AttackSession, least recently used first.
+        self._sessions = OrderedDict()
         self.log_queue = asyncio.Queue()
         self._loop = None
 
@@ -23,11 +34,11 @@ class SessionManager:
         self._loop = loop
 
     def _find_sessions(self, protocol, source_ip):
-        for session in self._sessions:
-            if session.protocol == protocol:
-                if session.source_ip == source_ip:
-                    return session
-        return None
+        key = (protocol, source_ip)
+        session = self._sessions.get(key)
+        if session is not None:
+            self._sessions.move_to_end(key)
+        return session
 
     def get_session(
         self,
@@ -37,8 +48,16 @@ class SessionManager:
         destination_ip=None,
         destination_port=None,
     ):
+        """Return the live session for (protocol, source_ip), or create one.
+
+        ``destination_ip`` may be a zero-argument callable. It is only called
+        when a new session is created, so per-packet callers can defer an
+        expensive lookup such as ``get_interface_ip``.
+        """
         attack_session = self._find_sessions(protocol, source_ip)
-        if not attack_session:
+        if attack_session is None:
+            if callable(destination_ip):
+                destination_ip = destination_ip()
             attack_session = AttackSession(
                 protocol,
                 source_ip,
@@ -48,15 +67,38 @@ class SessionManager:
                 self.log_queue,
                 self._loop,
             )
-            self._sessions.append(attack_session)
+            self._sessions[(protocol, source_ip)] = attack_session
+            self._evict_overflow()
         return attack_session
 
+    def _evict_overflow(self):
+        while len(self._sessions) > self.MAX_SESSIONS:
+            _, session = self._sessions.popitem(last=False)
+            logger.debug("Session store full, evicting %s", session.id)
+            session.set_ended()
+
+    def prune_sessions(self, timeout):
+        """End and drop sessions idle for at least ``timeout`` seconds."""
+        now = time.monotonic()
+        expired = [
+            key
+            for key, session in self._sessions.items()
+            if now - session.last_activity >= timeout
+        ]
+        for key in expired:
+            session = self._sessions.pop(key)
+            logger.debug("Session timed out: %s", session.id)
+            session.set_ended()
+        if expired:
+            logger.info("Pruned %d idle sessions", len(expired))
+        return len(expired)
+
     def delete_session(self, id):
-        for i, session in enumerate(self._sessions):
+        for key, session in self._sessions.items():
             if session.id == id:
-                del self._sessions[i]
+                del self._sessions[key]
                 break
 
     def purge_sessions(self):
-        self._sessions = []
+        self._sessions = OrderedDict()
         self.log_queue = asyncio.Queue()

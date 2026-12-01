@@ -8,6 +8,7 @@
 
 import asyncio
 import logging
+import time
 import uuid
 
 from datetime import datetime, timezone
@@ -39,7 +40,10 @@ class AttackSession(object):
         self.destination_port = destination_port
         self.timestamp = datetime.now(timezone.utc)
         self.public_ip = None
-        self.data = dict()
+        # Events go straight to the log queue. Only keep what pruning needs,
+        # so a long-lived or flooding source cannot grow this object.
+        self.last_activity = time.monotonic()
+        self.event_count = 0
         self._ended = False
 
     def _session_fields(self, event_time=None):
@@ -61,12 +65,9 @@ class AttackSession(object):
 
     def add_event(self, event_data):
         event_time = datetime.now(timezone.utc)
-        sec_elapsed = (event_time - self.timestamp).total_seconds()
-        elapse_ms = int(sec_elapsed * 1000)
-        while elapse_ms in self.data:
-            elapse_ms += 1
+        self.last_activity = time.monotonic()
+        self.event_count += 1
         event = self._dump_data(event_data, event_time=event_time)
-        self.data[elapse_ms] = event
         self._enqueue(event)
 
     def log_event(
@@ -121,7 +122,7 @@ class AttackSession(object):
             "dst_ip": self.destination_ip,
             "dst_port": self.destination_port,
             "public_ip": self.public_ip,
-            "data": self.data,
+            "event_count": self.event_count,
         }
 
     def set_ended(self):
