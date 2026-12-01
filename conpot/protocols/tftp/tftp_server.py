@@ -21,6 +21,7 @@
 import asyncio
 import os
 import logging
+from concurrent.futures import ThreadPoolExecutor
 
 from tftpy import TftpException, TftpTimeout
 
@@ -38,6 +39,12 @@ class TftpServer(object):
     """TFTP Server"""
 
     TIMEOUT_RETRIES = 5
+    # Cap concurrent upload/download sessions. Each session parks a worker
+    # thread on a blocking recvfrom for up to self.timeout seconds while it
+    # waits for a DATA packet. A dedicated bounded executor stops a flood of
+    # unauthenticated single-datagram requests (e.g. a bare WRQ) from starving
+    # the supervisor's shared default executor used by every other protocol.
+    MAX_SESSIONS = 32
 
     def __init__(self, template, template_directory, args, timeout=5):
         self.timeout = float(timeout)
@@ -51,6 +58,11 @@ class TftpServer(object):
         self.is_running = asyncio.Event()
 
         self.shutdown = False
+        # Dedicated bounded executor so TFTP cannot exhaust the shared pool.
+        self._executor = ThreadPoolExecutor(
+            max_workers=self.MAX_SESSIONS, thread_name_prefix="tftp-session"
+        )
+        self._active_sessions = 0
         self._init_vfs(template)
         logger.debug("TFTP server initialized.")
 
@@ -185,8 +197,24 @@ class TftpServer(object):
         return self._handle_async(buffer, client_addr)
 
     async def _handle_async(self, buffer, client_addr):
+        # Runs on the event-loop thread (scheduled from datagram_received), so
+        # the session counter needs no lock.
+        if self._active_sessions >= self.MAX_SESSIONS:
+            logger.warning(
+                "TFTP: session limit %d reached, dropping datagram from %s:%s",
+                self.MAX_SESSIONS,
+                client_addr[0],
+                client_addr[1],
+            )
+            return
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, self._serve_client, buffer, client_addr)
+        self._active_sessions += 1
+        try:
+            await loop.run_in_executor(
+                self._executor, self._serve_client, buffer, client_addr
+            )
+        finally:
+            self._active_sessions -= 1
 
     async def start(self, host, port):
         self._stop = asyncio.Event()
@@ -205,3 +233,4 @@ class TftpServer(object):
         self.shutdown = True
         if hasattr(self, "_stop"):
             self._stop.set()
+        self._executor.shutdown(wait=False, cancel_futures=True)
