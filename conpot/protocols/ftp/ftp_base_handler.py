@@ -53,7 +53,8 @@ class FTPMetrics(object):
         # basically we need a timeout time composite of timeout for
         # data_sock and client_sock. Let us say that timeout of 5 sec for data_sock
         # and command_sock is 300.
-        # Implementation note: Data sock is non-blocking. So the connection is closed when there is no data.
+        # Implementation note: data sock operations time out after
+        # FTPHandlerBase._data_sock_timeout, so an idle data connection is closed.
 
     @property
     def timeout(self):
@@ -118,6 +119,7 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
     _local_ip = "127.0.0.1"  # IP to bind the _data_listener_sock with.
     _ac_in_buffer_size = 4096  # incoming data buffer size (defaults 4096)
     _ac_out_buffer_size = 4096  # outgoing data buffer size (defaults 4096)
+    _data_sock_timeout = 5  # seconds; bounds connect/recv/send on the data channel
 
     def __init__(self, request, client_address, server):
         # ------------------------ Environment -------------------------
@@ -169,6 +171,9 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
             threading.Event()
         )  # Event when we are trying to send a file.
         self._data_channel_recv = threading.Event()  # Event for receiving a file.
+        # Set when the data channel was stopped with abort=True (timeout, reset,
+        # ABOR, disconnect) so a waiting STOR does not store a partial upload.
+        self._data_channel_aborted = False
         self.cli_ip, self.cli_port = (
             None,
             None,
@@ -425,29 +430,49 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
         :param send_recv: Whether the event is a send event or recv event. When set to 'send' data channel's socket
         writes data in the output queues else when set to 'read' data channel's socket reads data into the input queue.
         :type send_recv: str
+        :return: True if the data channel was started, else False (a reply was sent).
         """
-        try:
-            assert self.cli_port and self.cli_port and self._data_sock
-            if self._data_channel is True:
-                logger.debug("Already sending some data that has to finish first.")
-                # waait till that process finishes.
-                self._data_channel_send.wait()
-                self._data_channel_recv.wait()
-            if send_recv == "send":
-                # we just want to do send and not receive
-                self._data_channel_send.clear()
-                self._data_channel_recv.set()
-            else:
-                # we just want to do receive and not send
-                self._data_channel_recv.clear()
-                self._data_channel_send.set()
-            self._data_channel = True
-        except AssertionError:
+        if not (self.cli_ip and self.cli_port and self._data_sock):
             self.respond(b"425 Use PORT or PASV first.")
             logger.info(
                 "Can't initiate {} mode since either of IP or Port supplied by the "
                 "client are None".format(self.active_passive_mode)
             )
+            return False
+        if self._data_channel is True:
+            logger.debug("Already sending some data that has to finish first.")
+            # wait till that process finishes.
+            if not (
+                self._wait_for_event(self._data_channel_send)
+                and self._wait_for_event(self._data_channel_recv)
+            ):
+                self.respond(b"425 Can't open data connection.")
+                return False
+        if send_recv == "send":
+            # we just want to do send and not receive
+            self._data_channel_send.clear()
+            self._data_channel_recv.set()
+        else:
+            # we just want to do receive and not send
+            self._data_channel_recv.clear()
+            self._data_channel_send.set()
+        self._data_channel_aborted = False
+        self._data_channel = True
+        return True
+
+    def _wait_for_event(self, event):
+        """
+        Wait for a data channel event without parking the worker thread forever.
+        Gives up when the client disconnects or has been idle for longer than the
+        server timeout.
+        :return: True if the event was set, else False.
+        """
+        while not event.wait(timeout=1):
+            if self.disconnect_client:
+                return False
+            if self.metrics.timeout() >= self.config.timeout:
+                return False
+        return True
 
     def stop_data_channel(self, abort=False, purge=False, reason=None):
         if reason:
@@ -456,9 +481,11 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
             not self._command_channel_input_q.empty()
         ):
             if not abort:
-                # Wait for all transfers to complete.
-                self._data_channel_send.wait()
-                self._data_channel_recv.wait()
+                # Wait for all transfers to complete (bounded).
+                self._wait_for_event(self._data_channel_send)
+                self._wait_for_event(self._data_channel_recv)
+        if abort:
+            self._data_channel_aborted = True
         self._data_channel = False
         if self._data_sock and self._data_sock.fileno() != -1:
             self._data_sock.close()
@@ -596,22 +623,32 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
         :param _file_pos: Seek file to position before receiving.
         :param cmd: Command used for receiving file.
         """
+        if not self.start_data_channel(send_recv="recv"):
+            # No data connection (425 already sent). Nothing will ever arrive.
+            return
+        recv_err = None
+        logger.info("Receiving data from {}:{}".format(self.cli_ip, self.cli_port))
+        _data_fs_file = sanitize_file_name(
+            _file, self.client_address[0], str(self.client_address[1])
+        )
+        _data_fs_d = None
+        _file_d = None
+        # Wait till the transfer has finished. This depends on the remote client,
+        # so it is bounded and must not hold the (shared) VFS lock.
+        if (
+            not self._wait_for_event(self._data_channel_recv)
+            or self._data_channel_aborted
+            or self.disconnect_client
+        ):
+            self.stop_data_channel(
+                abort=True, purge=True, reason="{} transfer aborted.".format(cmd)
+            )
+            if not self.disconnect_client:
+                self.respond(b"426 Connection closed; transfer aborted.")
+            return
         # FIXME: acquire lock to files - both data_fs and vfs.
         with self.config.vfs.lock():
-            self.start_data_channel(send_recv="recv")
-            recv_err = None
-            logger.info("Receiving data from {}:{}".format(self.cli_ip, self.cli_port))
-            _data_fs_file = sanitize_file_name(
-                _file, self.client_address[0], str(self.client_address[1])
-            )
-            _data_fs_d = None
-            _file_d = None
-            # wait till all transfer has finished.
-            self._data_channel_recv.wait()
             try:
-                # we are blocking on queue for 10 seconds to wait for incoming data.
-                # If there is no data in the queue. We assume that transfer has been completed.
-                _data = self._data_channel_input_q.get()
                 _data_fs_d = self.config.data_fs.open(path=_data_fs_file, mode="wb")
                 if _file_pos == 0 and cmd == "STOR":
                     # overwrite file or create a new one.
@@ -630,10 +667,14 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
                         # cmd is REST
                         _file_d = self.config.vfs.open(path=_file, mode="rb+")
                         _file_d.seek(_file_pos)
-                _file_d.write(_data)
-                _data_fs_d.write(_data)
-                while not self._data_channel_input_q.empty():
-                    _data = self._data_channel_input_q.get()
+                # The data channel queues every chunk before it sets
+                # _data_channel_recv, so never block here. An empty queue is
+                # an empty upload.
+                while True:
+                    try:
+                        _data = self._data_channel_input_q.get_nowait()
+                    except queue.Empty:
+                        break
                     _file_d.write(_data)
                     _data_fs_d.write(_data)
                 logger.info(

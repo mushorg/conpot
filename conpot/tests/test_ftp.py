@@ -15,7 +15,9 @@
 # Foundation, Inc.,
 # 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
+import io
 import queue
+import socket
 import unittest
 import os
 from datetime import datetime
@@ -502,7 +504,8 @@ class TestFTPServer(unittest.TestCase):
             handler.do_PORT("127,000,0,1,195,80")
 
         data_socket = socket_factory.return_value
-        data_socket.setblocking.assert_called_once_with(True)
+        # Bounded blocking socket: connect/recv/send must not wait forever.
+        data_socket.settimeout.assert_called_once_with(handler._data_sock_timeout)
         data_socket.connect.assert_called_once_with(("127.0.0.1", 50000))
         handler.respond.assert_called_once_with(
             b"200 PORT Command Successful. Consider using PASV."
@@ -586,6 +589,46 @@ class TestFTPServer(unittest.TestCase):
         )
         self.vfs.remove("ftp_testing_stor.txt")
         self._remove_data_fs_upload("ftp_testing_stor.txt")
+
+    def _assert_vfs_lock_free(self, timeout=5):
+        lock = self.ftp_server.handler.config.vfs.lock()
+        self.assertTrue(lock.acquire(timeout=timeout), "VFS lock is still held")
+        lock.release()
+
+    def test_stor_without_data_channel_does_not_hang(self):
+        # STOR before PORT/PASV used to park the worker thread forever while
+        # holding the shared VFS lock (cross-protocol DoS via executor exhaustion).
+        self.client.timeout = 10
+        self.client_connect()
+        self.client.login()  # anonymous, enabled in the default template
+        with self.assertRaisesRegex(ftplib.error_temp, "^425"):
+            self.client.sendcmd("STOR no_data_channel.txt")
+        self.client.close()
+        self.client = ftplib.FTP(timeout=10)
+        self._assert_vfs_lock_free()
+        self.assertNotIn("no_data_channel.txt", self.vfs.listdir("/"))
+        # The server must still serve uploads.
+        self.test_stor()
+
+    def test_stor_idle_data_channel_times_out(self):
+        self.client.timeout = 20
+        self.client_init()
+        self.client.voidcmd("TYPE I")
+        host, port = self.client.makepasv()
+        with socket.create_connection((host, port), timeout=10):
+            self.assertTrue(self.client.sendcmd("STOR idle.txt").startswith("125"))
+            with self.assertRaisesRegex(ftplib.error_temp, "^426"):
+                self.client.getresp()
+        self._assert_vfs_lock_free()
+        self.assertNotIn("idle.txt", self.vfs.listdir("/"))
+
+    def test_stor_empty_file(self):
+        self.client.timeout = 10
+        self.client_init()
+        self.client.storbinary("stor ftp_empty_stor.txt", io.BytesIO(b""))
+        self.assertEqual(self.vfs.getsize("ftp_empty_stor.txt"), 0)
+        self.vfs.remove("ftp_empty_stor.txt")
+        self._remove_data_fs_upload("ftp_empty_stor.txt")
 
     def test_appe(self):
         self.client_init()
