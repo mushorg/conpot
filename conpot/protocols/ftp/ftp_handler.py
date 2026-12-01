@@ -510,8 +510,7 @@ class FTPCommandChannel(FTPHandlerBase):
                 self._data_sock,
                 (self.cli_ip, self.cli_port),
             ) = self._data_listener_sock.accept()
-            self._data_sock.setblocking(True)
-            self._data_sock.settimeout(None)
+            self._data_sock.settimeout(self._data_sock_timeout)
             logger.info(
                 "Client {} provided ({}:{}) for PASV connection.".format(
                     self.client_address, self.cli_ip, self.cli_port
@@ -556,7 +555,7 @@ class FTPCommandChannel(FTPHandlerBase):
             self.active_passive_mode = "PORT"
             self.cli_ip, self.cli_port = ip, port
             self._data_sock = socket.socket()
-            self._data_sock.setblocking(True)
+            self._data_sock.settimeout(self._data_sock_timeout)
             self._data_sock.connect((self.cli_ip, self.cli_port))
             logger.info("Client {} entered FTP active mode".format(self.client_address))
             logger.info(
