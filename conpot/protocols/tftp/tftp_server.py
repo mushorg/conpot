@@ -149,9 +149,17 @@ class TftpServer(object):
                 )
             )
             session.log_event(event_type="CONNECTION_LOST")
-        logger.info("TFTP: terminating connection: {}".format(context))
-        session.set_ended()
-        context.end()
+        except Exception as err:
+            # e.g. fs.errors.IllegalBackReference (a ValueError) for filenames
+            # that escape the TFTP root. Without this the transfer socket leaks.
+            logger.info(
+                "TFTP: Unexpected error in session {}: {!r}".format(context, err)
+            )
+            session.log_event(event_type="CONNECTION_LOST", error=repr(err))
+        finally:
+            logger.info("TFTP: terminating connection: {}".format(context))
+            session.set_ended()
+            context.end()
         # Gathering up metrics before terminating the connection.
         metrics = context.metrics
         if metrics.duration == 0:

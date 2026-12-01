@@ -1,12 +1,20 @@
 import unittest
 import filecmp
+import gc
+import os
+import socket
 import time
 from tftpy import TftpClient
 
 import conpot
 import conpot.core as conpot_core
 from conpot.protocols.tftp.tftp_server import TftpServer
-from conpot.utils.server_tasks import spawn_test_server, teardown_test_server
+from conpot.utils.server_tasks import (
+    drain_log_queue,
+    get_log_event,
+    spawn_test_server,
+    teardown_test_server,
+)
 
 
 class TestTFTPServer(unittest.TestCase):
@@ -70,3 +78,48 @@ class TestTFTPServer(unittest.TestCase):
         finally:
             _, _data_fs = conpot_core.get_vfs("tftp")
             _data_fs.remove("download")
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "needs /proc/self/fd")
+    def test_wrq_outside_root_does_not_leak_socket(self):
+        """A WRQ whose filename escapes the root must close its transfer socket
+        and log CONNECTION_LOST (issue #689)."""
+        n_requests = 5
+        wrq = b"\x00\x02" + b"../../../../tmp/conpot-tftp-poc" + b"\x00octet\x00"
+        addr = (
+            self.tftp_server.server.server_host,
+            self.tftp_server.server.server_port,
+        )
+        drain_log_queue(self.handle)
+        # Leaked sockets sit in reference cycles; keep the cyclic GC from
+        # closing them behind our back so the test sees the leak.
+        gc.disable()
+        try:
+            baseline = len(os.listdir("/proc/self/fd"))
+            client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                for _ in range(n_requests):
+                    client.sendto(wrq, addr)
+                    time.sleep(0.05)
+            finally:
+                client.close()
+
+            lost = 0
+            deadline = time.monotonic() + 5.0
+            while lost < n_requests and time.monotonic() < deadline:
+                try:
+                    event = get_log_event(self.handle, timeout=0.5)
+                except TimeoutError:
+                    continue
+                if event.get("event_type") == "CONNECTION_LOST":
+                    lost += 1
+            self.assertEqual(lost, n_requests)
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if len(os.listdir("/proc/self/fd")) <= baseline:
+                    break
+                time.sleep(0.05)
+            self.assertLessEqual(len(os.listdir("/proc/self/fd")), baseline)
+        finally:
+            gc.enable()
+        self.assertFalse(os.path.exists("/tmp/conpot-tftp-poc"))
