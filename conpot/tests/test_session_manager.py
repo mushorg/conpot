@@ -5,12 +5,15 @@
 # as published by the Free Software Foundation; either version 2
 # of the License, or (at your option) any later version.
 
+import asyncio
+import logging
 from datetime import timedelta
 from unittest import mock
 
 from freezegun import freeze_time
 
-from conpot.core.session_manager import SessionManager
+from conpot.core.attack_session import AttackSession
+from conpot.core.session_manager import MAX_LOG_QUEUE, LogQueue, SessionManager
 
 
 def _manager():
@@ -87,3 +90,46 @@ def test_session_does_not_retain_events():
     assert session.event_count == 1000
     assert not hasattr(session, "data")
     assert manager.log_queue.put_nowait.call_count == 1000
+
+
+def test_log_queue_drops_when_full_and_warns_once(caplog):
+    queue = LogQueue(maxsize=2)
+    with caplog.at_level(logging.WARNING, logger="conpot.core.session_manager"):
+        results = [queue.offer({"n": n}) for n in range(5)]
+    assert results == [True, True, False, False, False]
+    assert queue.qsize() == 2
+    assert queue.dropped == 3
+    assert [r.message for r in caplog.records].count(
+        "Log queue full (2 events), dropping session events (1 dropped so far)"
+    ) == 1
+
+
+def test_session_manager_log_queue_is_bounded():
+    assert SessionManager().log_queue.maxsize == MAX_LOG_QUEUE
+
+
+def test_events_from_worker_threads_are_dropped_not_queued_forever():
+    """A full queue must not pile up pending puts from handler threads (#707)."""
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        queue = LogQueue(maxsize=3)
+        session = AttackSession(
+            "modbus", "10.0.0.1", 1000, "127.0.0.1", 502, queue, loop
+        )
+
+        def flood():
+            for _ in range(50):
+                session.add_event({"type": "NEW_CONNECTION"})
+
+        await asyncio.to_thread(flood)
+        # Let the call_soon_threadsafe callbacks run.
+        for _ in range(10):
+            await asyncio.sleep(0)
+        pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        return queue.qsize(), queue.dropped, pending
+
+    size, dropped, pending = asyncio.run(run())
+    assert size == 3
+    assert dropped == 47
+    assert pending == []

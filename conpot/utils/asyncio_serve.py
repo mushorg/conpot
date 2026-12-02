@@ -15,6 +15,7 @@ import asyncio
 import errno
 import logging
 import socket
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 logger = logging.getLogger(__name__)
@@ -28,10 +29,14 @@ _ACCEPT_RESOURCE_ERRNOS = frozenset(
 # Seconds to wait before accept() is tried again after an error.
 ACCEPT_RETRY_DELAY = 1.0
 # Default cap on open client connections per serve_tcp_sync_handler listener.
-# Connections waiting for an executor worker hold a descriptor, but their
-# handler timeout does not start until a worker runs them, so idle clients
-# could otherwise exhaust descriptors for the whole process (#699).
+# Each open connection holds a descriptor and a worker thread of the
+# listener's executor, so idle clients could otherwise exhaust descriptors
+# for the whole process (#699).
 DEFAULT_MAX_CONNECTIONS = 64
+# Default upper bound in seconds on the lifetime of one client connection.
+# Handler timeouts bound each recv(), not the connection, so a client that
+# sends a byte now and then could otherwise hold a worker forever (#707).
+DEFAULT_MAX_CONNECTION_TIME = 600.0
 # Minimum seconds between "connection limit reached" warnings per listener.
 _LIMIT_WARNING_INTERVAL = 60.0
 
@@ -61,6 +66,7 @@ async def serve_tcp_sync_handler(
     name: str = "TCPServer",
     ssl_context=None,
     max_connections: int = DEFAULT_MAX_CONNECTIONS,
+    max_connection_time: float | None = DEFAULT_MAX_CONNECTION_TIME,
 ):
     """Accept TCP connections and run handler_obj.handle(sock, addr) in an executor.
 
@@ -71,6 +77,13 @@ async def serve_tcp_sync_handler(
     At most ``max_connections`` clients are open at once. When the limit is
     reached, the listener stops calling ``accept()`` and new clients wait in the
     kernel listen backlog, where they hold no descriptor in this process.
+
+    Each listener has its own executor with one worker per connection slot, so
+    an accepted client always gets a worker at once and one protocol cannot
+    starve the others or the shared default executor (#707).
+
+    A connection still open after ``max_connection_time`` seconds is shut down,
+    which makes the handler's blocking ``recv`` return. ``None`` disables this.
     """
     if ssl_context is not None:
         raise NotImplementedError(
@@ -79,6 +92,8 @@ async def serve_tcp_sync_handler(
         )
     if max_connections < 1:
         raise ValueError("max_connections must be at least 1")
+    if max_connection_time is not None and max_connection_time <= 0:
+        raise ValueError("max_connection_time must be positive or None")
 
     loop = asyncio.get_running_loop()
 
@@ -97,21 +112,42 @@ async def serve_tcp_sync_handler(
     client_tasks: set[asyncio.Task] = set()
     # One slot per open client connection, taken before accept().
     slots = asyncio.Semaphore(max_connections)
+    # One worker per slot: a handler never waits for a thread.
+    executor = ThreadPoolExecutor(
+        max_workers=max_connections, thread_name_prefix=f"{name}-worker"
+    )
 
     async def _run_handler(conn: socket.socket, peer) -> None:
         # Blocking recv/send/timeouts belong in the worker thread.
         conn.setblocking(True)
         try:
-            await loop.run_in_executor(None, handler_obj.handle, conn, peer)
+            await loop.run_in_executor(executor, handler_obj.handle, conn, peer)
         except ConnectionError as exc:
             # reset / broken pipe by the client is not a handler bug
             logger.info("%s connection closed by %s: %s", name, peer, exc)
         except Exception:
             logger.exception("%s connection handler crashed for %s", name, peer)
 
-    def _client_done(task: asyncio.Task, conn: socket.socket) -> None:
+    def _expire(conn: socket.socket, peer) -> None:
+        logger.info(
+            "%s closing connection from %s after %ss limit",
+            name,
+            peer,
+            max_connection_time,
+        )
+        try:
+            # Wakes the worker blocked in recv(); _client_done closes it.
+            conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def _client_done(
+        task: asyncio.Task, conn: socket.socket, expiry: asyncio.TimerHandle | None
+    ) -> None:
         # Close and free the slot here, not in _run_handler: this callback also
         # runs if the task was cancelled before _run_handler started.
+        if expiry is not None:
+            expiry.cancel()
         client_tasks.discard(task)
         try:
             conn.close()
@@ -183,7 +219,10 @@ async def serve_tcp_sync_handler(
             raise
         task = asyncio.create_task(_run_handler(conn, peer), name=f"{name}-client")
         client_tasks.add(task)
-        task.add_done_callback(lambda t: _client_done(t, conn))
+        expiry = None
+        if max_connection_time is not None:
+            expiry = loop.call_later(max_connection_time, _expire, conn, peer)
+        task.add_done_callback(lambda t: _client_done(t, conn, expiry))
         return True
 
     accept_task = asyncio.create_task(_accept_loop(), name=f"{name}-accept")
@@ -203,6 +242,8 @@ async def serve_tcp_sync_handler(
             task.cancel()
         if client_tasks:
             await asyncio.gather(*client_tasks, return_exceptions=True)
+        # Workers still in a handler see their socket closed and return.
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
 async def serve_tcp_async_handler(

@@ -11,6 +11,7 @@ import logging
 import os
 
 import configparser
+from concurrent.futures import ThreadPoolExecutor
 
 import conpot
 from conpot.core.loggers.sqlite_log import SQLiteLogger
@@ -120,6 +121,16 @@ class LogWorker(object):
         self.enabled = True
         self._stop.clear()
         loop = asyncio.get_running_loop()
+        # Sinks run on their own thread, not the default executor, so busy
+        # protocol handlers cannot stop logging (#707). One worker keeps the
+        # events in order.
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="log-worker")
+        try:
+            await self._consume(loop, executor)
+        finally:
+            executor.shutdown(wait=False)
+
+    async def _consume(self, loop, executor):
         next_prune = loop.time() + self.PRUNE_INTERVAL
         while self.enabled and not self._stop.is_set():
             # Prune on a fixed schedule. Waiting for an idle queue would let
@@ -137,7 +148,7 @@ class LogWorker(object):
             event["template"] = self.template_name
             event["conpot_version"] = conpot.__version__
             try:
-                await loop.run_in_executor(None, self._dispatch, event)
+                await loop.run_in_executor(executor, self._dispatch, event)
             except Exception:
                 logger.exception("Failed to dispatch log event")
 

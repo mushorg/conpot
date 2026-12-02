@@ -22,6 +22,7 @@ import errno
 import socket
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 from conpot.utils import asyncio_serve
@@ -238,6 +239,130 @@ class TestConnectionLimit(unittest.TestCase):
                 object(),
                 stop_event=asyncio.Event(),
                 max_connections=0,
+            )
+
+        with self.assertRaises(ValueError):
+            asyncio.run(main())
+
+
+class ThreadRecordingHandler:
+    def __init__(self):
+        self.handled = threading.Event()
+        self.thread_name = None
+
+    def handle(self, sock, addr):
+        self.thread_name = threading.current_thread().name
+        self.handled.set()
+
+
+class TestExecutorIsolation(unittest.TestCase):
+    """Handlers must not depend on the shared default executor (#707)."""
+
+    def test_handler_runs_while_default_executor_is_busy(self):
+        async def main():
+            loop = asyncio.get_running_loop()
+            # A one-thread default executor, kept busy for the whole test.
+            default = ThreadPoolExecutor(max_workers=1)
+            loop.set_default_executor(default)
+            release = threading.Event()
+            blocker = loop.run_in_executor(None, release.wait, 10)
+
+            stop = asyncio.Event()
+            ready = asyncio.Event()
+            handler = ThreadRecordingHandler()
+            task = asyncio.create_task(
+                serve_tcp_sync_handler(
+                    "127.0.0.1",
+                    0,
+                    handler,
+                    stop_event=stop,
+                    ready_event=ready,
+                    name="IsolatedServer",
+                )
+            )
+            await ready.wait()
+            # Not asyncio.to_thread: that would need the busy default executor.
+            client = socket.create_connection(("127.0.0.1", handler.server_port))
+            handled = False
+            for _ in range(100):
+                if handler.handled.is_set():
+                    handled = True
+                    break
+                await asyncio.sleep(0.02)
+            client.close()
+            release.set()
+            await blocker
+            stop.set()
+            await task
+            return handled, handler.thread_name
+
+        handled, thread_name = asyncio.run(main())
+        self.assertTrue(handled, "handler waited for the default executor")
+        self.assertTrue(thread_name.startswith("IsolatedServer-worker"))
+
+
+class IdleReader:
+    """Reads until EOF without a socket timeout, like a careless handler."""
+
+    def __init__(self):
+        self.returned = threading.Event()
+
+    def handle(self, sock, addr):
+        try:
+            while sock.recv(1024):
+                pass
+        except OSError:
+            pass
+        finally:
+            self.returned.set()
+
+
+class TestConnectionTimeLimit(unittest.TestCase):
+    def _serve_idle_client(self, max_connection_time, wait):
+        async def main():
+            stop = asyncio.Event()
+            ready = asyncio.Event()
+            handler = IdleReader()
+            task = asyncio.create_task(
+                serve_tcp_sync_handler(
+                    "127.0.0.1",
+                    0,
+                    handler,
+                    stop_event=stop,
+                    ready_event=ready,
+                    name="TestServer",
+                    max_connection_time=max_connection_time,
+                )
+            )
+            await ready.wait()
+            client = await asyncio.to_thread(
+                socket.create_connection, ("127.0.0.1", handler.server_port)
+            )
+            returned = await asyncio.to_thread(handler.returned.wait, wait)
+            client.close()
+            stop.set()
+            await task
+            return returned
+
+        return asyncio.run(main())
+
+    def test_idle_connection_is_closed_after_limit(self):
+        with self.assertLogs("conpot.utils.asyncio_serve", level="INFO") as logs:
+            returned = self._serve_idle_client(0.2, 5)
+        self.assertTrue(returned, "idle connection outlived max_connection_time")
+        self.assertIn("after 0.2s limit", "\n".join(logs.output))
+
+    def test_no_limit_keeps_connection(self):
+        self.assertFalse(self._serve_idle_client(None, 0.5))
+
+    def test_invalid_time_limit_is_rejected(self):
+        async def main():
+            await serve_tcp_sync_handler(
+                "127.0.0.1",
+                0,
+                object(),
+                stop_event=asyncio.Event(),
+                max_connection_time=0,
             )
 
         with self.assertRaises(ValueError):
