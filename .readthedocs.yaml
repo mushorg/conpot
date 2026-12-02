@@ -19,7 +19,7 @@ build:
   jobs:
     install:
       - pip install --upgrade uv
-      - UV_PROJECT_ENVIRONMENT="${READTHEDOCS_VIRTUALENV_PATH}" uv sync --frozen --link-mode=copy
+      - UV_PROJECT_ENVIRONMENT="${READTHEDOCS_VIRTUALENV_PATH}" uv sync --frozen --group docs --link-mode=copy
 
 sphinx:
   configuration: docs/source/conf.py

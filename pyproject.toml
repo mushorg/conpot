@@ -7,10 +7,10 @@ name = "conpot"
 description = "Conpot is an ICS honeypot with the goal to collect intelligence about the motives and methods of adversaries targeting industrial control systems"
 readme = "README.md"
 license = "GPL-2.0-only"
-authors = [{ name = "MushMush Foundation", email = "glastopf@public.honeynet.org" }]
+authors = [{ name = "MushMush Foundation", email = "glaslos@gmail.com" }]
 keywords = ["ICS", "SCADA", "honeypot"]
 classifiers = [
-    "Development Status :: 6 - Beta",
+    "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Operating System :: POSIX :: Linux",
@@ -22,16 +22,10 @@ classifiers = [
 requires-python = ">=3.14"
 dynamic = ["version"]
 dependencies = [
-    "setuptools>=84.1.0,<85",
     "pysnmp>=7.1.22,<8",
-    "pysnmp-mibs",
     "pysmi>=1.6.1",
     "pyasn1==0.6.5",
-    "lxml",
     "schema",
-    "requests",
-    "sphinx",
-    "legacy-cgi; python_version >= '3.13'",
     "crc16",
     "natsort",
     "scapy>=2.6.0,<3",
@@ -45,9 +39,7 @@ dependencies = [
     "fs @ git+https://github.com/ihaveamac/pyfilesystem2.git@266dff7984b66425d38cbd6cf7c5f18a8a98d369",
     "python-slugify",
     "tftpy",
-    "freezegun!=0.3.13",
     "cryptography==50.0.0",
-    "sphinx_rtd_theme",
     "psutil",
     "aiohttp==3.14.4",
     "dnp3py==0.4.0",
@@ -56,6 +48,8 @@ dependencies = [
 
 [project.urls]
 Homepage = "http://conpot.org"
+Documentation = "https://conpot.readthedocs.io/"
+Source = "https://github.com/mushorg/conpot"
 
 [project.scripts]
 conpot = "conpot.cli:main"
@@ -74,10 +68,8 @@ include = ["conpot*"]
 [tool.setuptools.package-data]
 conpot = [
     "data.tar",
-    "template.xsd",
     "testing.cfg",
     "templates/**/*",
-    "protocols/**/*.xsd",
     "tests/data/**/*",
     "tests/data/**/.gitignore",
 ]
@@ -87,10 +79,22 @@ conpot = ["**/__pycache__/*", "**/*.py", "**/*.pyc", "ConpotTempFS/**"]
 
 [dependency-groups]
 dev = [
+    { include-group = "docs" },
     "black==26.10.1",
+    "freezegun",
     "pytest",
+    "requests",
+]
+docs = [
+    "sphinx",
+    "sphinx_rtd_theme",
 ]
 
 [tool.black]
 target-version = ["py314"]
 required-version = "26.10.1"
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+addopts = "-ra -q"
+testpaths = ["conpot/tests"]

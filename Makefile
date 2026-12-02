@@ -22,7 +22,7 @@ lint:
 
 .PHONY: docs
 docs:
-	uv run sphinx-build -b html docs/source docs/build
+	uv run --group docs sphinx-build -b html docs/source docs/build
 
 .PHONY: clean
 clean:
