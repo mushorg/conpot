@@ -47,10 +47,13 @@ Keys are declared in ``template.toml``:
     memoryModbusSlave0BlockA = { value = "[random.randint(0,1) for b in range(0,128)]" }
 
 * Plain scalars are stored as-is.
-* ``{ value = "..." }`` — the string is passed to ``eval()``. ``random`` is available
-  in that evaluation context.
-* ``{ function = "module.Class" [, params = [...]] }`` — import path of a class;
-  Conpot stores an instance (optional ``params`` list for the constructor).
+* ``{ value = "..." }`` — the string is evaluated once at startup as a restricted
+  Python expression (literals, arithmetic, list comprehensions, ``random.randint``,
+  ``random.uniform``, ``round``, ``range``, ``bytearray`` and a few more). See
+  :doc:`templates` for the full list.
+* ``{ function = "module.Class" [, params = [...]] }`` — import path of a class
+  defined under ``conpot.emulators``; Conpot stores an instance (optional
+  ``params`` list for the constructor).
 
 
 Protocol config files (for example ``snmp.toml``, ``tftp.toml``, ``modbus.toml``)
@@ -143,8 +146,10 @@ Notes for contributors
 
 * ``get_value`` asserts that the key exists. Fail fast in templates rather than
   returning silent defaults.
-* ``type="value"`` uses ``eval``. Keep template expressions simple and treat
-  profile XML as trusted configuration written by the operator.
+* ``{ value = "..." }`` expressions do not run arbitrary Python, but still treat
+  templates as trusted configuration written by the operator (see
+  :doc:`templates`). New helpers for expressions go into
+  ``conpot/utils/safe_eval.py``; new emulators go under ``conpot/emulators``.
 * Observers run asynchronously (asyncio task or thread). Avoid calling back into
   the databus from ``get_value`` implementations in a way that re-enters the same
   key while observers are firing.

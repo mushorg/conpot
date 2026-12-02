@@ -28,6 +28,7 @@ from aiohttp import hdrs, web
 
 import conpot.core as conpot_core
 from conpot.utils.networking import str_to_bytes
+from conpot.utils.safe_eval import safe_eval
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,8 @@ def substitute_template_fields(payload):
             return str(result) if result is not None else match.group(0)
         elif source == "eval":
             try:
-                return str(eval(key))
+                # key comes from the template; restricted subset only (#709)
+                return str(safe_eval(key))
             except Exception as e:
                 logger.exception(e)
                 return match.group(0)

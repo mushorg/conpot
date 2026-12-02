@@ -5,6 +5,7 @@
 # as published by the Free Software Foundation; either version 2
 # of the License, or (at your option) any later version.
 
+import ast
 import asyncio
 import json
 import logging
@@ -60,7 +61,7 @@ class LogWorker(object):
             port = config.getint("hpfriends", "port")
             ident = config.get("hpfriends", "ident")
             secret = config.get("hpfriends", "secret")
-            channels = eval(config.get("hpfriends", "channels"))
+            channels = ast.literal_eval(config.get("hpfriends", "channels"))
             try:
                 self.friends_feeder = HPFriendsLogger(
                     host, port, ident, secret, channels
