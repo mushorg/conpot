@@ -622,6 +622,69 @@ class TestFTPServer(unittest.TestCase):
         self._assert_vfs_lock_free()
         self.assertNotIn("idle.txt", self.vfs.listdir("/"))
 
+    def _stor_raw(self, file_name, payload, cmd="STOR"):
+        """Upload over a raw PASV socket; return the final control reply."""
+        self.client.voidcmd("TYPE I")
+        host, port = self.client.makepasv()
+        with socket.create_connection((host, port), timeout=10) as data_sock:
+            self.assertTrue(self.client.sendcmd(f"{cmd} {file_name}").startswith("125"))
+            try:
+                data_sock.sendall(payload)
+            except OSError:
+                pass  # the server may drop the data connection mid-upload
+        return self.client.getresp()
+
+    def test_stor_over_size_limit(self):
+        # Uploads used to be buffered whole in memory, with no size limit.
+        config = self.ftp_server.handler.config
+        config.max_upload_size = 8192
+        stored_before = config.total_upload_bytes
+        self.client.timeout = 20
+        self.client_init()
+        with self.assertRaisesRegex(ftplib.error_perm, "^552"):
+            self._stor_raw("too_big.bin", b"A" * (64 * 1024))
+        self._assert_vfs_lock_free()
+        self.assertNotIn("too_big.bin", self.vfs.listdir("/"))
+        self.assertEqual(config.total_upload_bytes, stored_before)
+        suffix = "-" + slugify("too_big.bin")
+        self.assertFalse(
+            [n for n in self.data_fs.listdir("/") if n.endswith(suffix)],
+            "partial upload was copied to data_fs",
+        )
+        # An upload of exactly the limit still succeeds.
+        self.assertTrue(self._stor_raw("at_limit.bin", b"B" * 8192).startswith("226"))
+        self.assertEqual(self.vfs.getsize("at_limit.bin"), 8192)
+        self.assertEqual(config.total_upload_bytes, stored_before + 8192)
+        self.vfs.remove("at_limit.bin")
+        self._remove_data_fs_upload("at_limit.bin")
+
+    def test_stor_over_total_quota(self):
+        config = self.ftp_server.handler.config
+        config.total_upload_bytes = config.max_total_upload_size
+        self.client.timeout = 10
+        self.client_init()
+        with self.assertRaisesRegex(ftplib.error_perm, "^552"):
+            self.client.storbinary("stor over_quota.txt", io.BytesIO(b"data"))
+        self.assertNotIn("over_quota.txt", self.vfs.listdir("/"))
+        # The control connection still works.
+        self.assertTrue(self.client.voidcmd("NOOP").startswith("200"))
+
+    def test_appe_over_size_limit(self):
+        # The limit applies to the resulting file, not just the appended bytes.
+        config = self.ftp_server.handler.config
+        config.max_upload_size = 100
+        _file_name = "ftp_appe_limit.txt"
+        with self.vfs.open(_file_name, mode="wb") as _server_file:
+            _server_file.write(b"x" * 90)
+        try:
+            self.client.timeout = 20
+            self.client_init()
+            with self.assertRaisesRegex(ftplib.error_perm, "^552"):
+                self._stor_raw(_file_name, b"y" * 20, cmd="APPE")
+            self.assertEqual(self.vfs.getsize(_file_name), 90)
+        finally:
+            self.vfs.remove(_file_name)
+
     def test_stor_empty_file(self):
         self.client.timeout = 10
         self.client_init()

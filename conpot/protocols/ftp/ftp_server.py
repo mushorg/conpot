@@ -17,6 +17,7 @@
 
 import asyncio
 import logging
+import threading
 
 from os import R_OK, W_OK
 from datetime import datetime
@@ -28,6 +29,11 @@ from conpot.utils.asyncio_serve import serve_tcp_sync_handler
 import conpot.core as conpot_core
 
 logger = logging.getLogger(__name__)
+
+# Upload limits, overridable per template in [ftp.ftp_vfs]. They bound the
+# memory one transfer can buffer and the disk the uploads can fill.
+DEFAULT_MAX_UPLOAD_SIZE = 16 * 1024 * 1024
+DEFAULT_MAX_TOTAL_UPLOAD_SIZE = 256 * 1024 * 1024
 
 
 class FTPConfig(object):
@@ -142,8 +148,50 @@ class FTPConfig(object):
         self.dir_default_perms = oct(int(str(vfs["upload_file_perms"]), 8))
         self._custom_files = vfs.get("files", [])
         self._custom_dirs = vfs.get("dirs", [])
+        # Largest file (in bytes) a single STOR/APPE/REST/STOU may produce.
+        self.max_upload_size = int(vfs.get("max_upload_size", DEFAULT_MAX_UPLOAD_SIZE))
+        # Total bytes the uploads may store in data_fs.
+        self.max_total_upload_size = int(
+            vfs.get("max_total_upload_size", DEFAULT_MAX_TOTAL_UPLOAD_SIZE)
+        )
+        if self.max_upload_size < 0 or self.max_total_upload_size < 0:
+            raise FTPException("FTP upload limits must not be negative")
+        self.upload_lock = threading.Lock()
         self._init_user_db()  # Initialize User DB
         self._init_fs()  # Initialize FTP file system.
+        # data_fs is persistent, so count what earlier runs stored.
+        self.total_upload_bytes = self._data_fs_size()
+        if self.total_upload_bytes >= self.max_total_upload_size:
+            logger.warning(
+                "FTP data_fs already holds %s bytes (quota %s). Uploads will be refused.",
+                self.total_upload_bytes,
+                self.max_total_upload_size,
+            )
+
+    def _data_fs_size(self):
+        try:
+            return sum(self.data_fs.getsize(path) for path in self.data_fs.walk.files())
+        except Exception:
+            logger.exception("Unable to compute FTP data_fs size")
+            return 0
+
+    def upload_allowance(self, file_pos=0):
+        """
+        Bytes a new transfer may receive. The data_fs copy also stores the
+        first file_pos bytes of the target file (APPE/REST), so they count too.
+        :return: allowance in bytes, negative if no upload is allowed.
+        """
+        with self.upload_lock:
+            remaining_total = self.max_total_upload_size - self.total_upload_bytes
+        return min(self.max_upload_size, remaining_total) - file_pos
+
+    def reserve_upload(self, nbytes):
+        """Atomically account nbytes against the quota. False if over quota."""
+        with self.upload_lock:
+            if self.total_upload_bytes + nbytes > self.max_total_upload_size:
+                return False
+            self.total_upload_bytes += nbytes
+            return True
 
     def _init_fs(self):
         # Create/register all necessary users and groups in the file system
