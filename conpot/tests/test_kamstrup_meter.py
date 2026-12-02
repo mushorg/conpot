@@ -22,10 +22,13 @@ import unittest
 from crc16.crc16pure import crc16xmodem
 
 import conpot
-from conpot.protocols.kamstrup_meter import messages
+from conpot.protocols.kamstrup_meter import kamstrup_constants, messages
 from conpot.protocols.kamstrup_meter.command_responder import CommandResponder
 from conpot.protocols.kamstrup_meter.kamstrup_server import KamstrupServer
-from conpot.protocols.kamstrup_meter.request_parser import KamstrupRequestParser
+from conpot.protocols.kamstrup_meter.request_parser import (
+    MAX_FRAME_SIZE,
+    KamstrupRequestParser,
+)
 from conpot.templates.parse import parse_toml_config
 from conpot.utils.networking import chr_py3
 from conpot.utils.server_tasks import spawn_test_server, teardown_test_server
@@ -41,6 +44,19 @@ def _build_login_request(comm_address, pin_code):
     ]
     crc = crc16xmodem(bytes(body))
     frame = [0x80] + body + [crc >> 8, crc & 0xFF, 0x0D]
+    return bytes(frame)
+
+
+def _build_frame(body):
+    """Frame a KMP request body (address, command, payload) with CRC, escaping and EOT."""
+    crc = crc16xmodem(bytes(body))
+    frame = [0x80]
+    for b in list(body) + [crc >> 8, crc & 0xFF]:
+        if b in kamstrup_constants.NEED_ESCAPE:
+            frame += [kamstrup_constants.ESCAPE, b ^ 0xFF]
+        else:
+            frame.append(b)
+    frame.append(0x0D)
     return bytes(frame)
 
 
@@ -149,3 +165,83 @@ class TestKamstrup(unittest.TestCase):
             for _ in range(1000):
                 self.request_parser.add_byte(chr(0))
             self.assertIsNone(self.request_parser.get_request())
+
+    def _feed(self, data):
+        for b in data:
+            self.request_parser.add_byte(chr(b))
+
+    def test_short_frames_dropped(self):
+        for frame in (b"\x80\x0d", b"\x80\x01\x0d", b"\x80\x01\x02\x03\x0d"):
+            self._feed(frame)
+            self.assertIsNone(self.request_parser.get_request())
+            self.assertEqual(len(self.request_parser.bytes), 0)
+        # the parser is still usable afterwards
+        self._feed(_build_login_request(0x3F, self.login_pin))
+        parsed = self.request_parser.get_request()
+        self.assertIsInstance(parsed, messages.KamstrupRequestLogin)
+
+    def test_bad_crc_dropped(self):
+        frame = bytearray(_build_login_request(0x3F, self.login_pin))
+        frame[-2] ^= 0x01
+        self._feed(frame)
+        self.assertIsNone(self.request_parser.get_request())
+        self.assertEqual(len(self.request_parser.bytes), 0)
+
+    def test_malformed_payload_with_valid_crc_dropped(self):
+        # register request with no register count byte
+        self._feed(
+            _build_frame([0x3F, messages.KamstrupRequestGetRegisters.command_byte])
+        )
+        self.assertIsNone(self.request_parser.get_request())
+
+    def test_oversized_frame_discarded(self):
+        self._feed(b"\x80" + b"\x41" * (MAX_FRAME_SIZE * 2))
+        self.assertIsNone(self.request_parser.get_request())
+        self.assertLessEqual(len(self.request_parser.frame), MAX_FRAME_SIZE)
+        self.assertFalse(self.request_parser.parsing)
+        self._feed(_build_login_request(0x3F, self.login_pin))
+        parsed = self.request_parser.get_request()
+        self.assertIsInstance(parsed, messages.KamstrupRequestLogin)
+
+    def test_unterminated_frame_does_not_accumulate(self):
+        # each call must consume its input, not rescan everything sent so far
+        self._feed(b"\x80")
+        for _ in range(256):
+            self._feed(b"\x41" * 1024)
+            self.assertIsNone(self.request_parser.get_request())
+            self.assertEqual(len(self.request_parser.bytes), 0)
+            self.assertLessEqual(len(self.request_parser.frame), MAX_FRAME_SIZE + 1)
+
+    def test_escaped_bytes_decoded_once(self):
+        # 0x1b and 0x0d in the PIN must be escaped on the wire; calling
+        # get_request after every byte must not decode them a second time
+        pin = 0x1B0D
+        frame = _build_frame(
+            [0x3F, messages.KamstrupRequestLogin.command_byte, pin >> 8, pin & 0xFF]
+        )
+        parsed = None
+        for b in frame:
+            self.request_parser.add_byte(chr(b))
+            parsed = self.request_parser.get_request()
+        self.assertIsInstance(parsed, messages.KamstrupRequestLogin)
+        self.assertEqual(parsed.pin_code, pin)
+
+    def test_back_to_back_frames(self):
+        self._feed(_build_login_request(0x3F, 1111) + _build_login_request(0x3F, 2222))
+        first = self.request_parser.get_request()
+        second = self.request_parser.get_request()
+        self.assertEqual(first.pin_code, 1111)
+        self.assertEqual(second.pin_code, 2222)
+        self.assertIsNone(self.request_parser.get_request())
+        self.assertEqual(len(self.request_parser.bytes), 0)
+
+    def test_short_frame_over_socket_then_login(self):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(5)
+        s.connect(("127.0.0.1", self.kamstrup_management_server.server.server_port))
+        s.sendall(b"\x80\x0d" + _build_login_request(0x3F, self.login_pin))
+        data = s.recv(1024)
+        s.close()
+        self.assertEqual(data[0], 0x40)
+        self.assertEqual(data[2], 0x92)
+        self.assertEqual(data[3], 0x00)
