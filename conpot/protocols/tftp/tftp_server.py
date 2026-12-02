@@ -21,11 +21,13 @@
 import asyncio
 import os
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor
 
-from tftpy import TftpException, TftpTimeout
+from tftpy import TftpErrors, TftpException, TftpTimeout
 
 import conpot.core as conpot_core
+from conpot.core.upload_quota import UploadQuota
 from conpot.protocols.tftp import tftp_handler
 from conpot.core.protocol_wrapper import conpot_protocol
 from conpot.utils.asyncio_serve import serve_udp_datagram
@@ -45,6 +47,9 @@ class TftpServer(object):
     # unauthenticated single-datagram requests (e.g. a bare WRQ) from starving
     # the supervisor's shared default executor used by every other protocol.
     MAX_SESSIONS = 32
+    # Upper bound in seconds on one transfer. The size limit bounds the number
+    # of blocks, but a client may send each block just before the timeout.
+    MAX_SESSION_TIME = 600
 
     def __init__(self, template, template_directory, args, timeout=5):
         self.timeout = float(timeout)
@@ -80,6 +85,8 @@ class TftpServer(object):
             vfs_dst_path=self.root_path,
             src_path=self.add_src,
         )
+        # Limits for uploads stored in the persistent data_fs (#710).
+        self.upload_quota = UploadQuota.from_config(self.data_fs, "TFTP", template)
         if self.add_src:
             logger.info(
                 "TFTP Serving File System from {} at {} in vfs. TFTP data_fs sub directory: {}".format(
@@ -134,26 +141,13 @@ class TftpServer(object):
             client_addr[0], client_addr[1], self.timeout, self.root, None, None
         )
         context.vfs, context.data_fs = self.vfs, self.data_fs
+        context.upload_quota = self.upload_quota
         if self.shutdown:
             logger.info("Shutting down now. Disconnecting {}".format(client_addr))
             session.log_event(event_type="CONNECTION_TERMINATED")
         try:
             context.start(buffer)
-            context.cycle()
-        except TftpTimeout as err:
-            logger.info("Timeout occurred %s: %s" % (context, str(err)))
-            session.log_event(event_type="CONNECTION_TIMEOUT")
-            context.retry_count += 1
-            # TODO: We should accept retries from the user.
-            if context.retry_count >= self.TIMEOUT_RETRIES:
-                logger.info(
-                    "TFTP: Hit max {} retries on {}, giving up".format(
-                        self.TIMEOUT_RETRIES, context
-                    )
-                )
-            else:
-                logger.info("TFTP: resending on session %s" % context)
-                context.state.resendLast()
+            self._run_transfer(context, session)
         except TftpException as err:
             logger.info(
                 "TFTP: Fatal exception thrown from session {}: {}".format(
@@ -185,6 +179,35 @@ class TftpServer(object):
         logger.info("%.2f bytes in resent data" % metrics.resent_bytes)
         logger.info("%d duplicate packets" % metrics.dupcount)
         del context
+
+    def _run_transfer(self, context, session):
+        """Handle packets until the transfer ends, stalls or runs out of time.
+
+        Each cycle() handles one packet. A transfer used to stop after the
+        first one, so uploads and downloads of more than one block failed.
+        """
+        deadline = time.monotonic() + self.MAX_SESSION_TIME
+        received = False
+        while context.state is not None:
+            if time.monotonic() >= deadline:
+                context.state.sendError(TftpErrors.NotDefined)
+                raise TftpException(
+                    "Session exceeded {}s, giving up".format(self.MAX_SESSION_TIME)
+                )
+            try:
+                context.cycle()
+                received = True
+            except TftpTimeout as err:
+                logger.info("Timeout occurred %s: %s" % (context, str(err)))
+                session.log_event(event_type="CONNECTION_TIMEOUT")
+                context.retry_count += 1
+                # A request that is never followed up (e.g. a bare WRQ) gets
+                # no retries, so it holds a worker for one timeout only.
+                if not received or context.retry_count >= self.TIMEOUT_RETRIES:
+                    logger.info("TFTP: giving up on {}".format(context))
+                    return
+                logger.info("TFTP: resending on session %s" % context)
+                context.state.resendLast()
 
     def handle(self, buffer, client_addr):
         # tftpy cycle() blocks on a TID socket; run it off the event loop.

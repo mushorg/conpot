@@ -72,6 +72,9 @@ mkdir_directory_perms = "0o766"
 max_upload_size = 16777216
 # Total bytes uploads may store in data_fs (includes earlier runs).
 max_total_upload_size = 268435456
+# Total files uploads may store in data_fs (includes earlier runs). Every
+# upload is a new file, so this also limits empty uploads.
+max_upload_files = 1000
 files = [
   { path = "/data/ftp/ftp_data.txt", owner_uid = 13, perms = "0o777", last_accessed = 1533152352.517261, last_modified = 1533152352.517261 },
 ]
