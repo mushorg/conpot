@@ -39,6 +39,7 @@ class KamstrupServer(object):
         self.command_responder = CommandResponder(template)
         self.server_active = True
         self.server = None
+        self.timeout = 5
         conpot_core.get_databus().observe_value("reboot_signal", self.reboot)
         logger.info("Kamstrup protocol server initialized.")
 
@@ -54,7 +55,7 @@ class KamstrupServer(object):
         self.server_active = True
 
     def handle(self, sock, address):
-        sock.settimeout(5)
+        sock.settimeout(self.timeout)
         session = conpot_core.get_session(
             "kamstrup_protocol",
             address[0],
@@ -79,7 +80,6 @@ class KamstrupServer(object):
 
                 if not raw_request:
                     logger.info("Kamstrup client disconnected. (%s)", session.id)
-                    session.log_event(event_type="CONNECTION_LOST")
                     break
 
                 for x in raw_request:
@@ -88,7 +88,7 @@ class KamstrupServer(object):
                 while True:
                     request = parser.get_request()
                     if not request:
-                        session.log_event(event_type="CONNECTION_LOST")
+                        # no complete frame yet, wait for more data
                         break
                     else:
                         request_hex = binascii.hexlify(bytearray(request.message_bytes))
@@ -114,9 +114,13 @@ class KamstrupServer(object):
 
         except socket.timeout:
             logger.debug("Socket timeout, remote: %s. (%s)", address[0], session.id)
+        except socket.error as e:
+            logger.debug(
+                "Socket error, remote: %s: %s. (%s)", address[0], e, session.id
+            )
+        finally:
             session.log_event(event_type="CONNECTION_LOST")
-
-        sock.close()
+            sock.close()
 
     async def start(self, host, port):
         self.host = host
