@@ -120,6 +120,9 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
     _ac_in_buffer_size = 4096  # incoming data buffer size (defaults 4096)
     _ac_out_buffer_size = 4096  # outgoing data buffer size (defaults 4096)
     _data_sock_timeout = 5  # seconds; bounds connect/recv/send on the data channel
+    _EXCEEDED_STORAGE = (
+        b"552 Requested file action aborted. Exceeded storage allocation."
+    )
 
     def __init__(self, request, client_address, server):
         # ------------------------ Environment -------------------------
@@ -174,6 +177,12 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
         # Set when the data channel was stopped with abort=True (timeout, reset,
         # ABOR, disconnect) so a waiting STOR does not store a partial upload.
         self._data_channel_aborted = False
+        # Upload accounting for the current receive transfer. The data channel
+        # aborts once _recv_bytes exceeds _recv_limit, so at most _recv_limit
+        # bytes are ever buffered in _data_channel_input_q.
+        self._recv_limit = 0
+        self._recv_bytes = 0
+        self._recv_over_limit = False
         self.cli_ip, self.cli_port = (
             None,
             None,
@@ -424,12 +433,13 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
 
     # -- FTP Data Channel --------------
 
-    def start_data_channel(self, send_recv="send"):
+    def start_data_channel(self, send_recv="send", recv_limit=0):
         """
         Starts the data channel. To be called from the command-processing path.
         :param send_recv: Whether the event is a send event or recv event. When set to 'send' data channel's socket
         writes data in the output queues else when set to 'read' data channel's socket reads data into the input queue.
         :type send_recv: str
+        :param recv_limit: Max bytes a 'recv' transfer may receive before it is aborted.
         :return: True if the data channel was started, else False (a reply was sent).
         """
         if not (self.cli_ip and self.cli_port and self._data_sock):
@@ -454,6 +464,9 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
             self._data_channel_recv.set()
         else:
             # we just want to do receive and not send
+            self._recv_limit = recv_limit
+            self._recv_bytes = 0
+            self._recv_over_limit = False
             self._data_channel_recv.clear()
             self._data_channel_send.set()
         self._data_channel_aborted = False
@@ -519,16 +532,15 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
                         data = self._data_channel_output_q.get()
                         if data["type"] == "raw_data":
                             logger.info(
-                                "Send data {} at {}:{} for client : {}".format(
-                                    data["data"],
-                                    self.cli_ip,
-                                    self.cli_port,
-                                    self.client_address,
-                                )
+                                "Send %s bytes at %s:%s for client : %s",
+                                len(data["data"]),
+                                self.cli_ip,
+                                self.cli_port,
+                                self.client_address,
                             )
                             self.metrics.last_active = time.time()
                             self._data_sock.send(data["data"])
-                            self.metrics.data_channel_bytes_send += len(data)
+                            self.metrics.data_channel_bytes_send += len(data["data"])
                         elif data["type"] == "file":
                             file_name = data["file"]
                             if self.config.vfs.isfile(file_name):
@@ -560,30 +572,33 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
                     # must be a receiving event. Get data from socket and add it to input_q
                     # Receive data, log it and add it to the data channel input queue.
                     self.respond(b"125 Transfer starting.")
-                    data = self._data_sock.recv(self._ac_in_buffer_size)
-                    if data and data != b"":
+                    while True:
+                        data = self._data_sock.recv(self._ac_in_buffer_size)
+                        if not data:
+                            break
                         self.metrics.last_active = time.time()
-                        # There is some data -- could be a file.
                         logger.debug(
-                            "Received {} from client {} on {}:{}".format(
-                                data, self.client_address, self.cli_ip, self.cli_port
-                            )
+                            "Received %s bytes from client %s on %s:%s",
+                            len(data),
+                            self.client_address,
+                            self.cli_ip,
+                            self.cli_port,
                         )
                         self.metrics.data_channel_bytes_recv += len(data)
-                        self._data_channel_input_q.put(data)
-                        while data and data != b"":
-                            self.metrics.last_active = time.time()
-                            data = self._data_sock.recv(self._ac_in_buffer_size)
-                            logger.debug(
-                                "Received {} from client {} on {}:{}".format(
-                                    data,
-                                    self.client_address,
-                                    self.cli_ip,
-                                    self.cli_port,
-                                )
+                        self._recv_bytes += len(data)
+                        if self._recv_bytes > self._recv_limit:
+                            # Stop before buffering more than the limit.
+                            # recv_file() sees the abort and replies 552.
+                            self._recv_over_limit = True
+                            self.stop_data_channel(
+                                abort=True,
+                                purge=True,
+                                reason="Upload from {} exceeds {} bytes.".format(
+                                    self.client_address, self._recv_limit
+                                ),
                             )
-                            self.metrics.data_channel_bytes_recv += len(data)
-                            self._data_channel_input_q.put(data)
+                            return
+                        self._data_channel_input_q.put(data)
                     # Data is in the input queue. recv_file() writes it and
                     # sends 226 after VFS metadata is updated.
                     self._data_channel_recv.set()
@@ -623,7 +638,20 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
         :param _file_pos: Seek file to position before receiving.
         :param cmd: Command used for receiving file.
         """
-        if not self.start_data_channel(send_recv="recv"):
+        allowance = self.config.upload_allowance(_file_pos)
+        if allowance < 0:
+            logger.info(
+                "Refusing %s of %s from %s: upload limit or quota reached.",
+                cmd,
+                _file,
+                self.client_address,
+            )
+            if not self._data_channel:
+                # Drop the data connection the client opened for this upload.
+                self.stop_data_channel(abort=True, purge=True)
+            self.respond(self._EXCEEDED_STORAGE)
+            return
+        if not self.start_data_channel(send_recv="recv", recv_limit=allowance):
             # No data connection (425 already sent). Nothing will ever arrive.
             return
         recv_err = None
@@ -644,7 +672,18 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
                 abort=True, purge=True, reason="{} transfer aborted.".format(cmd)
             )
             if not self.disconnect_client:
-                self.respond(b"426 Connection closed; transfer aborted.")
+                if self._recv_over_limit:
+                    self.respond(self._EXCEEDED_STORAGE)
+                else:
+                    self.respond(b"426 Connection closed; transfer aborted.")
+            return
+        # data_fs stores the first _file_pos bytes of the target too (APPE/REST).
+        # Parallel uploads share the quota, so reserve it atomically.
+        if not self.config.reserve_upload(_file_pos + self._recv_bytes):
+            self.stop_data_channel(
+                abort=True, purge=True, reason="{} over upload quota.".format(cmd)
+            )
+            self.respond(self._EXCEEDED_STORAGE)
             return
         # FIXME: acquire lock to files - both data_fs and vfs.
         with self.config.vfs.lock():

@@ -67,6 +67,11 @@ default_owner = 13
 default_perms = "0o777"
 upload_file_perms = "0o755"
 mkdir_directory_perms = "0o766"
+# Largest file in bytes one upload may produce (STOR/APPE/REST/STOU). Larger
+# uploads are aborted with 552. Bounds the memory one transfer buffers.
+max_upload_size = 16777216
+# Total bytes uploads may store in data_fs (includes earlier runs).
+max_total_upload_size = 268435456
 files = [
   { path = "/data/ftp/ftp_data.txt", owner_uid = 13, perms = "0o777", last_accessed = 1533152352.517261, last_modified = 1533152352.517261 },
 ]
