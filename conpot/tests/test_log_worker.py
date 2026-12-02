@@ -6,7 +6,9 @@
 # of the License, or (at your option) any later version.
 
 import asyncio
+import configparser
 import json
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
@@ -189,3 +191,83 @@ def test_dispatch_does_not_use_default_executor():
 
     assert asyncio.run(run()), "LogWorker waited for the default executor"
     worker.json_logger.log.assert_called_once()
+
+
+def test_start_writes_events_to_sqlite_sink(tmp_path, monkeypatch):
+    """Events dispatched through LogWorker.start() must reach the SQLite database."""
+    monkeypatch.chdir(tmp_path)
+    config = configparser.ConfigParser()
+    config.read_dict(
+        {
+            "common": {"sensorid": "honeypot-sqlite"},
+            "sqlite": {"enabled": "True"},
+            "json": {"enabled": "False"},
+            "hpfriends": {"enabled": "False"},
+            "syslog": {"enabled": "False"},
+        }
+    )
+    session_manager = mock.Mock()
+    session_manager.log_queue = asyncio.Queue()
+    worker = LogWorker(
+        config,
+        template=None,
+        session_manager=session_manager,
+        public_ip="9.8.7.6",
+        template_directory="/opt/conpot/templates/default",
+    )
+    worker._process_sessions = lambda: None
+    db_file = tmp_path / "logs" / "conpot.db"
+
+    events = [
+        {
+            "session_id": f"sess-{idx}",
+            "protocol": "modbus",
+            "src_ip": "1.2.3.4",
+            "src_port": 1000 + idx,
+            "event_type": "NEW_CONNECTION" if idx == 0 else "REQUEST",
+            "request": f"req-{idx}",
+            "response": f"resp-{idx}",
+        }
+        for idx in range(3)
+    ]
+
+    def _row_count():
+        if not db_file.exists():
+            return 0
+        with sqlite3.connect(str(db_file)) as conn:
+            return conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+
+    async def run():
+        task = asyncio.create_task(worker.start())
+        for event in events:
+            await worker.log_queue.put(dict(event))
+        for _ in range(100):
+            if _row_count() == len(events):
+                break
+            await asyncio.sleep(0.02)
+        worker.stop()
+        await asyncio.wait_for(task, timeout=5)
+
+    try:
+        asyncio.run(run())
+    finally:
+        worker.sqlite_logger.close()
+
+    with sqlite3.connect(str(db_file)) as conn:
+        rows = conn.execute(
+            "SELECT session, protocol, request, response, event_type, event_json "
+            "FROM events ORDER BY id"
+        ).fetchall()
+
+    assert len(rows) == 3
+    for idx, row in enumerate(rows):
+        assert row[0] == f"sess-{idx}"
+        assert row[1] == "modbus"
+        assert row[2] == f"req-{idx}"
+        assert row[3] == f"resp-{idx}"
+        assert row[4] == ("NEW_CONNECTION" if idx == 0 else "REQUEST")
+        payload = json.loads(row[5])
+        assert payload["sensorid"] == "honeypot-sqlite"
+        assert payload["template"] == "default"
+        assert payload["conpot_version"] == conpot.__version__
+        assert payload["public_ip"] == "9.8.7.6"
