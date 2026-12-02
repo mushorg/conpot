@@ -84,6 +84,15 @@ class AttackSession(object):
             event_data["error"] = error
         self.add_event(event_data)
 
+    def _put(self, payload):
+        # LogQueue.offer drops the event when the queue is full; never wait
+        # for space, or a flood would pile up pending puts instead (#707).
+        offer = getattr(self.log_queue, "offer", None)
+        if offer is not None:
+            offer(payload)
+        else:
+            self.log_queue.put_nowait(payload)
+
     def _enqueue(self, payload):
         try:
             loop = asyncio.get_running_loop()
@@ -92,11 +101,11 @@ class AttackSession(object):
         if loop is not None and loop.is_running():
             try:
                 if asyncio.get_running_loop() is loop:
-                    self.log_queue.put_nowait(payload)
+                    self._put(payload)
                     return
             except RuntimeError:
                 pass
-            asyncio.run_coroutine_threadsafe(self.log_queue.put(payload), loop)
+            loop.call_soon_threadsafe(self._put, payload)
             return
         # No running loop (unit tests with fakes / before supervisor start).
         if hasattr(self.log_queue, "put_nowait"):

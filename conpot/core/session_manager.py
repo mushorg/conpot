@@ -16,6 +16,45 @@ from conpot.core.attack_session import AttackSession
 
 logger = logging.getLogger(__name__)
 
+# Upper bound on session events waiting for the LogWorker. Events carry
+# attacker data, and the sinks can be slower than a flood (#707).
+MAX_LOG_QUEUE = 10000
+# Minimum seconds between "log queue full" warnings.
+_DROP_WARNING_INTERVAL = 60.0
+
+
+class LogQueue(asyncio.Queue):
+    """Bounded event queue that drops new events when it is full.
+
+    Call ``offer`` from the event loop thread only.
+    """
+
+    def __init__(self, maxsize=MAX_LOG_QUEUE):
+        super().__init__(maxsize)
+        self.dropped = 0
+        self._last_drop_warning = None
+
+    def offer(self, item):
+        """Queue item without waiting. Return False if it was dropped."""
+        try:
+            self.put_nowait(item)
+            return True
+        except asyncio.QueueFull:
+            self.dropped += 1
+            now = time.monotonic()
+            if (
+                self._last_drop_warning is None
+                or now - self._last_drop_warning >= _DROP_WARNING_INTERVAL
+            ):
+                self._last_drop_warning = now
+                logger.warning(
+                    "Log queue full (%d events), dropping session events "
+                    "(%d dropped so far)",
+                    self.maxsize,
+                    self.dropped,
+                )
+            return False
+
 
 # one instance only
 class SessionManager:
@@ -26,7 +65,7 @@ class SessionManager:
     def __init__(self):
         # (protocol, source_ip) -> AttackSession, least recently used first.
         self._sessions = OrderedDict()
-        self.log_queue = asyncio.Queue()
+        self.log_queue = LogQueue()
         self._loop = None
 
     def attach_event_loop(self, loop):
@@ -101,4 +140,4 @@ class SessionManager:
 
     def purge_sessions(self):
         self._sessions = OrderedDict()
-        self.log_queue = asyncio.Queue()
+        self.log_queue = LogQueue()

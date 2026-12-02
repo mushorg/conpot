@@ -7,6 +7,8 @@
 
 import asyncio
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import conpot
@@ -157,3 +159,33 @@ def test_start_prunes_sessions_while_events_keep_arriving():
 
     asyncio.run(run())
     assert len(sweeps) >= 3
+
+
+def test_dispatch_does_not_use_default_executor():
+    """Busy protocol handlers in the default executor must not stop logging (#707)."""
+    worker = _worker()
+    worker._process_sessions = lambda: None
+    worker.json_logger = mock.Mock()
+    event = {"session_id": "abc", "protocol": "modbus"}
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        release = threading.Event()
+        blocker = loop.run_in_executor(None, release.wait, 10)
+        task = asyncio.create_task(worker.start())
+        await worker.log_queue.put(event)
+        for _ in range(100):
+            if worker.json_logger.log.called:
+                break
+            await asyncio.sleep(0.02)
+        # Check before the default executor is free again.
+        logged_while_busy = worker.json_logger.log.called
+        release.set()
+        await blocker
+        worker.stop()
+        await asyncio.wait_for(task, timeout=5)
+        return logged_while_busy
+
+    assert asyncio.run(run()), "LogWorker waited for the default executor"
+    worker.json_logger.log.assert_called_once()
