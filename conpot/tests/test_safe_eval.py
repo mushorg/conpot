@@ -7,6 +7,7 @@
 
 """Templates must not be able to run arbitrary code (#709)."""
 
+import configparser
 import glob
 import os
 import tomllib
@@ -189,17 +190,20 @@ def test_proxy_decoder_must_be_a_shipped_proxy_decoder():
 
 
 def _hpfriends_config(channels):
-    options = {
-        ("common", "sensorid"): "default",
-        ("hpfriends", "host"): "127.0.0.1",
-        ("hpfriends", "ident"): "ident",
-        ("hpfriends", "secret"): "secret",
-        ("hpfriends", "channels"): channels,
-    }
-    config = mock.Mock()
-    config.get.side_effect = lambda section, option: options[(section, option)]
-    config.getboolean.side_effect = lambda section, option: section == "hpfriends"
-    config.getint.return_value = 10000
+    config = configparser.ConfigParser(interpolation=None)
+    config.read_dict(
+        {
+            "common": {"sensorid": "default"},
+            "hpfriends": {
+                "enabled": "True",
+                "host": "127.0.0.1",
+                "port": "10000",
+                "ident": "ident",
+                "secret": "secret",
+                "channels": channels,
+            },
+        }
+    )
     return config
 
 
@@ -215,6 +219,8 @@ def test_hpfriends_channels_are_parsed_as_literal():
 
 
 def test_hpfriends_channels_do_not_run_code():
-    with mock.patch("conpot.core.log_worker.HPFriendsLogger"):
-        with pytest.raises(ValueError):
-            _log_worker(_hpfriends_config("__import__('os').getcwd()"))
+    # The literal parse fails; the sink stays disabled and conpot runs on.
+    with mock.patch("conpot.core.log_worker.HPFriendsLogger") as feeder:
+        worker = _log_worker(_hpfriends_config("__import__('os').getcwd()"))
+    feeder.assert_not_called()
+    assert worker.friends_feeder is None

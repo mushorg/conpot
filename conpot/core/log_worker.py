@@ -27,6 +27,13 @@ logger = logging.getLogger(__name__)
 class LogWorker(object):
     # Seconds between idle-session sweeps.
     PRUNE_INTERVAL = 2.0
+    # Default for [session] timeout, in seconds.
+    DEFAULT_SESSION_TIMEOUT = 5.0
+    # Backoff in seconds before the consumer loop is restarted after a crash.
+    RESTART_DELAY = 1.0
+    MAX_RESTART_DELAY = 60.0
+    # Minimum seconds between repeated prune error logs.
+    ERROR_LOG_INTERVAL = 60.0
 
     def __init__(
         self, config, template, session_manager, public_ip, template_directory=None
@@ -48,45 +55,91 @@ class LogWorker(object):
             self.sensorid = config.get("common", "sensorid")
         except configparser.NoSectionError, configparser.NoOptionError:
             self.sensorid = "default"
+        # Checked once here, not on every prune tick (#712).
+        self.session_timeout = self._read_session_timeout(config)
 
-        if config.getboolean("sqlite", "enabled"):
-            self.sqlite_logger = SQLiteLogger()
-
-        if config.getboolean("json", "enabled"):
-            filename = config.get("json", "filename")
-            self.json_logger = JsonLogger(filename)
-
-        if config.getboolean("hpfriends", "enabled"):
-            host = config.get("hpfriends", "host")
-            port = config.getint("hpfriends", "port")
-            ident = config.get("hpfriends", "ident")
-            secret = config.get("hpfriends", "secret")
-            channels = ast.literal_eval(config.get("hpfriends", "channels"))
-            try:
-                self.friends_feeder = HPFriendsLogger(
-                    host, port, ident, secret, channels
-                )
-            except Exception as e:
-                logger.exception(e)
-                self.friends_feeder = None
-
-        if config.getboolean("syslog", "enabled"):
-            host = config.get("syslog", "host")
-            port = config.getint("syslog", "port")
-            facility = config.get("syslog", "facility")
-            logdevice = config.get("syslog", "device")
-            logsocket = config.get("syslog", "socket")
-            self.syslog_client = SysLogger(host, port, facility, logdevice, logsocket)
+        # A sink that cannot start must not stop conpot or the other sinks
+        # (#712). Its error is logged and the sink stays disabled.
+        self.sqlite_logger = self._create_sink("sqlite", self._create_sqlite)
+        self.json_logger = self._create_sink("json", self._create_json)
+        self.friends_feeder = self._create_sink("hpfriends", self._create_hpfriends)
+        self.syslog_client = self._create_sink("syslog", self._create_syslog)
 
         self.enabled = True
         self._stop = asyncio.Event()
+        self._last_prune_error = None
+
+    @classmethod
+    def _read_session_timeout(cls, config):
+        try:
+            value = config.get("session", "timeout")
+        except configparser.NoSectionError, configparser.NoOptionError:
+            return cls.DEFAULT_SESSION_TIMEOUT
+        try:
+            timeout = float(value)
+        except ValueError:
+            timeout = None
+        if timeout is None or not timeout > 0:
+            raise ValueError(
+                "[session] timeout must be a positive number of seconds, "
+                "not {!r}".format(value)
+            )
+        return timeout
+
+    def _create_sink(self, name, factory):
+        try:
+            if not self.config.getboolean(name, "enabled"):
+                return None
+        except configparser.NoSectionError, configparser.NoOptionError:
+            return None
+        try:
+            return factory()
+        except Exception:
+            logger.exception("%s logger could not start; it stays disabled", name)
+            return None
+
+    def _create_sqlite(self):
+        return SQLiteLogger()
+
+    def _create_json(self):
+        return JsonLogger(self.config.get("json", "filename"))
+
+    def _create_hpfriends(self):
+        config = self.config
+        return HPFriendsLogger(
+            config.get("hpfriends", "host"),
+            config.getint("hpfriends", "port"),
+            config.get("hpfriends", "ident"),
+            config.get("hpfriends", "secret"),
+            ast.literal_eval(config.get("hpfriends", "channels")),
+        )
+
+    def _create_syslog(self):
+        config = self.config
+        return SysLogger(
+            config.get("syslog", "host"),
+            config.getint("syslog", "port"),
+            config.get("syslog", "facility"),
+            config.get("syslog", "device"),
+            config.get("syslog", "socket"),
+        )
 
     def _process_sessions(self):
+        self.session_manager.prune_sessions(self.session_timeout)
+
+    def _prune(self, loop):
+        # An error here must not end the consumer loop (#712). The prune runs
+        # every PRUNE_INTERVAL, so log a repeated error only now and then.
         try:
-            session_timeout = self.config.get("session", "timeout")
-        except configparser.NoSectionError, configparser.NoOptionError:
-            session_timeout = 5
-        self.session_manager.prune_sessions(float(session_timeout))
+            self._process_sessions()
+        except Exception:
+            now = loop.time()
+            if (
+                self._last_prune_error is None
+                or now - self._last_prune_error >= self.ERROR_LOG_INTERVAL
+            ):
+                self._last_prune_error = now
+                logger.exception("Failed to prune idle sessions")
 
     def _dispatch(self, event):
         if self.public_ip:
@@ -127,9 +180,33 @@ class LogWorker(object):
         # events in order.
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="log-worker")
         try:
-            await self._consume(loop, executor)
+            await self._supervise(loop, executor)
         finally:
             executor.shutdown(wait=False)
+
+    async def _supervise(self, loop, executor):
+        """Restart the consumer loop after a crash instead of dying (#712).
+
+        A dead LogWorker task stops the whole honeypot, so only cancellation
+        or stop() may end it.
+        """
+        delay = self.RESTART_DELAY
+        while self.enabled and not self._stop.is_set():
+            started = loop.time()
+            try:
+                await self._consume(loop, executor)
+                return
+            except Exception:
+                # A loop that ran for a while before it failed starts over at
+                # the shortest delay.
+                if loop.time() - started >= self.MAX_RESTART_DELAY:
+                    delay = self.RESTART_DELAY
+                logger.exception("LogWorker crashed; restarting in %.1fs", delay)
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
+            delay = min(delay * 2, self.MAX_RESTART_DELAY)
 
     async def _consume(self, loop, executor):
         next_prune = loop.time() + self.PRUNE_INTERVAL
@@ -137,7 +214,7 @@ class LogWorker(object):
             # Prune on a fixed schedule. Waiting for an idle queue would let
             # any steady trickle of events stop pruning forever.
             if loop.time() >= next_prune:
-                self._process_sessions()
+                self._prune(loop)
                 next_prune = loop.time() + self.PRUNE_INTERVAL
             try:
                 event = await asyncio.wait_for(

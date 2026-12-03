@@ -6,22 +6,31 @@
 # of the License, or (at your option) any later version.
 
 import asyncio
+import configparser
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+import logging
 from unittest import mock
+
+import pytest
 
 import conpot
 from conpot.core.log_worker import LogWorker
 from conpot.core.loggers.json_log import JsonLogger
 
 
-def _config(sensorid="default"):
-    config = mock.Mock()
-    config.get.side_effect = lambda section, option: {
-        ("common", "sensorid"): sensorid,
-    }[(section, option)]
-    config.getboolean.return_value = False
+def _config(sensorid="default", extra=""):
+    """A config with every sink disabled, plus optional extra INI text."""
+    config = configparser.ConfigParser()
+    config.read_string(
+        "[common]\nsensorid = {}\n".format(sensorid)
+        + "".join(
+            "[{}]\nenabled = False\n".format(sink)
+            for sink in ("sqlite", "json", "hpfriends", "syslog")
+        )
+    )
+    config.read_string(extra)
     return config
 
 
@@ -189,3 +198,129 @@ def test_dispatch_does_not_use_default_executor():
 
     assert asyncio.run(run()), "LogWorker waited for the default executor"
     worker.json_logger.log.assert_called_once()
+
+
+# Errors outside _dispatch must not stop the LogWorker or conpot (#712).
+
+
+def _worker_with(config, session_manager=None):
+    if session_manager is None:
+        session_manager = mock.Mock()
+        session_manager.log_queue = asyncio.Queue()
+    return LogWorker(config, None, session_manager, None)
+
+
+def test_failing_sink_constructor_disables_only_that_sink(tmp_path):
+    config = _config(
+        extra="[sqlite]\nenabled = True\n"
+        "[json]\nenabled = True\nfilename = {}\n".format(tmp_path / "c.json")
+    )
+    with mock.patch(
+        "conpot.core.log_worker.SQLiteLogger",
+        side_effect=PermissionError("chown denied"),
+    ):
+        worker = _worker_with(config)
+    assert worker.sqlite_logger is None
+    assert isinstance(worker.json_logger, JsonLogger)
+    worker.json_logger.fileHandle.close()
+
+
+def test_incomplete_sink_config_disables_only_that_sink():
+    # [syslog] without host/port used to raise NoOptionError at startup.
+    worker = _worker_with(_config(extra="[syslog]\nenabled = True\n"))
+    assert worker.syslog_client is None
+
+
+def test_session_timeout_is_read_once():
+    assert _worker_with(_config()).session_timeout == 5.0
+    worker = _worker_with(_config(extra="[session]\ntimeout = 30\n"))
+    assert worker.session_timeout == 30.0
+
+
+@pytest.mark.parametrize("value", ["soon", "0", "-1"])
+def test_invalid_session_timeout_fails_at_startup(value):
+    with pytest.raises(ValueError, match="timeout"):
+        _worker_with(_config(extra="[session]\ntimeout = {}\n".format(value)))
+
+
+def _run_until_logged(worker, events, timeout=5.0):
+    """Start the worker, queue events, return once the json sink saw them."""
+
+    async def run():
+        task = asyncio.create_task(worker.start())
+        for event in events:
+            await worker.log_queue.put(event)
+        deadline = asyncio.get_running_loop().time() + timeout
+        while asyncio.get_running_loop().time() < deadline:
+            if worker.json_logger.log.call_count >= 1 and worker.log_queue.empty():
+                break
+            await asyncio.sleep(0.02)
+        alive = not task.done()
+        worker.stop()
+        await asyncio.wait_for(task, timeout=5)
+        return alive
+
+    return asyncio.run(run())
+
+
+def test_prune_error_does_not_stop_the_worker(caplog):
+    session_manager = mock.Mock()
+    session_manager.log_queue = asyncio.Queue()
+    session_manager.prune_sessions.side_effect = RuntimeError("prune bug")
+    worker = _worker_with(_config(), session_manager)
+    worker.PRUNE_INTERVAL = 0.01
+    worker.json_logger = mock.Mock()
+
+    async def delayed_event():
+        await asyncio.sleep(0.2)
+        return {"session_id": "abc", "protocol": "modbus"}
+
+    async def run():
+        task = asyncio.create_task(worker.start())
+        await worker.log_queue.put(await delayed_event())
+        for _ in range(100):
+            if worker.json_logger.log.called:
+                break
+            await asyncio.sleep(0.02)
+        alive = not task.done()
+        worker.stop()
+        await asyncio.wait_for(task, timeout=5)
+        return alive
+
+    with caplog.at_level(logging.ERROR, logger="conpot.core.log_worker"):
+        assert asyncio.run(run()), "LogWorker stopped after a prune error"
+    assert session_manager.prune_sessions.call_count > 3
+    worker.json_logger.log.assert_called_once()
+    # One error log, not one per prune tick.
+    assert [r.message for r in caplog.records].count(
+        "Failed to prune idle sessions"
+    ) == 1
+
+
+def test_consumer_crash_is_restarted(caplog):
+    worker = _worker_with(_config())
+    worker._process_sessions = lambda: None
+    worker.RESTART_DELAY = 0.01
+    worker.json_logger = mock.Mock()
+    # Not a dict: enriching it raises TypeError inside the consumer loop.
+    bad, good = None, {"session_id": "good", "protocol": "modbus"}
+    with caplog.at_level(logging.ERROR, logger="conpot.core.log_worker"):
+        assert _run_until_logged(worker, [bad, good]), "LogWorker task died"
+    worker.json_logger.log.assert_called_once()
+    assert worker.json_logger.log.call_args.args[0]["session_id"] == "good"
+    assert any("restarting" in r.message for r in caplog.records)
+
+
+def test_stop_ends_the_worker_during_restart_backoff():
+    worker = _worker_with(_config())
+    worker._process_sessions = lambda: None
+    worker.RESTART_DELAY = 30
+
+    async def run():
+        task = asyncio.create_task(worker.start())
+        await worker.log_queue.put(None)
+        await asyncio.sleep(0.1)
+        worker.stop()
+        await asyncio.wait_for(task, timeout=2)
+
+    asyncio.run(run())
