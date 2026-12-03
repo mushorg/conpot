@@ -12,6 +12,32 @@ from conpot.utils.networking import sanitize_file_name
 logger = logging.getLogger(__name__)
 
 
+class TftpUploadRefused(TftpException):
+    """An upload would exceed the size limit or the data_fs quota (#710)."""
+
+
+class TFTPStateServerExpectDAT(TftpStateExpectDAT):
+    """Expect DATA for an upload, and stop it at the upload limit."""
+
+    def handleDat(self, pkt):
+        limit = self.context.upload_limit
+        if (
+            limit is not None
+            and pkt.blocknumber == self.context.next_block
+            and self.context.metrics.bytes + len(pkt.data) > limit
+        ):
+            self.sendError(TftpErrors.DiskFull)
+            raise TftpUploadRefused(
+                "Upload of {} exceeds {} bytes".format(
+                    self.context.file_to_transfer, limit
+                )
+            )
+        next_state = super().handleDat(pkt)
+        if isinstance(next_state, TftpStateExpectDAT):
+            return TFTPStateServerExpectDAT(self.context)
+        return next_state
+
+
 class TFTPState(tftpy.TftpStates.TftpState):
     def __int__(self, context):
         super().__init__(context)
@@ -147,8 +173,8 @@ class TFTPStateServerRecvWRQ(TFTPServerState):
         logger.debug("In TFTPStateServerRecvWRQ.handle")
         sendoack = self.serverInitial(pkt, raddress, rport)
         path = self.full_path
-        self.context.file_path = path
         path = path.decode() if isinstance(path, bytes) else path
+        self._check_upload_allowed()
         logger.info("Opening file %s for writing" % path)
         if self.context.vfs.exists(path):
             logger.warning(
@@ -157,6 +183,8 @@ class TFTPStateServerRecvWRQ(TFTPServerState):
             )
         self.make_subdirs()
         self.context.fileobj = self.context.vfs.open(path, "wb")
+        # Set only now: end() removes this file if the upload does not finish.
+        self.context.file_path = self.full_path
         # Options negotiation.
         if sendoack:
             logger.debug("Sending OACK to client")
@@ -165,7 +193,29 @@ class TFTPStateServerRecvWRQ(TFTPServerState):
             logger.debug("No requested options, expecting transfer to begin...")
             self.sendACK()
         self.context.next_block = 1
-        return TftpStateExpectDAT(self.context)
+        return TFTPStateServerExpectDAT(self.context)
+
+    def _check_upload_allowed(self):
+        """Refuse the WRQ before any write if the quota is used up."""
+        quota = self.context.upload_quota
+        if quota is None:
+            return
+        allowance = quota.allowance()
+        announced = (self.context.options or {}).get("tsize")
+        try:
+            announced = int(announced) if announced is not None else None
+        except ValueError:
+            announced = None
+        # Refuse at 0 too: opening the file would already truncate an
+        # existing file of the same name before any DATA arrives.
+        if allowance <= 0 or (announced is not None and announced > allowance):
+            self.sendError(TftpErrors.DiskFull)
+            raise TftpUploadRefused(
+                "Upload of {} refused: upload limit or quota reached".format(
+                    self.context.file_to_transfer
+                )
+            )
+        self.context.upload_limit = allowance
 
 
 class TFTPStateServerStart(TFTPState):
@@ -191,6 +241,10 @@ class TFTPContextServer(tftpy.TftpContexts.TftpContextServer):
     """Simple TFTP server handler wrapper. Use conpot's filesystem wrappers rather than os.*"""
 
     file_path = None
+    # Set by TftpServer: the protocol's UploadQuota, and the byte limit of
+    # the current upload.
+    upload_quota = None
+    upload_limit = None
     _already_uploaded = (
         False  # Since with UDP, we can't differentiate between when a user disconnected
     )
@@ -234,24 +288,51 @@ class TFTPContextServer(tftpy.TftpContexts.TftpContextServer):
         if self.fileobj is not None and not self.fileobj.closed:
             logger.debug("self.fileobj is open - closing")
             self.fileobj.close()
-        if not self.state and (not self._already_uploaded):
-            if self.file_path:
-                # Return None only when transfer is complete!
+        if self.file_path and not self._already_uploaded:
+            _file_path = (
+                self.file_path
+                if isinstance(self.file_path, str)
+                else self.file_path.decode()
+            )
+            # state is None only when the transfer is complete.
+            if self.state:
+                # Aborted, timed out or over the limit: do not keep a partial
+                # upload in the VFS, where it would count against nothing.
+                logger.info("TFTP: removing incomplete upload %s", _file_path)
+                self._remove_upload(_file_path)
+            else:
                 logger.info("TFTP : Transfer Complete!")
-                _file_path = (
-                    self.file_path
-                    if isinstance(self.file_path, str)
-                    else self.file_path.decode()
-                )
-                _data_fs_filename = sanitize_file_name(
-                    "".join(_file_path.split("/")[-1:]), self.host, self.port
-                )
-                logger.info("Opening {} for data_fs writing.".format(_data_fs_filename))
-                with self.vfs.open(_file_path, "rb") as _vfs_file:
-                    with self.data_fs.open(_data_fs_filename, "wb") as _data_file:
-                        content = _vfs_file.read()
-                        _data_file.write(content)
+                self._store_upload(_file_path)
             self._already_uploaded = True
         self.metrics.end_time = time.time()
         logger.debug("Set metrics.end_time to %s", self.metrics.end_time)
         self.metrics.compute()
+
+    def _store_upload(self, file_path):
+        """Copy a complete upload to data_fs if the quota allows it."""
+        with self.vfs.open(file_path, "rb") as _vfs_file:
+            content = _vfs_file.read()
+        if self.upload_quota is not None and not self.upload_quota.reserve(
+            len(content)
+        ):
+            # Parallel uploads can use up the quota during this transfer.
+            logger.warning(
+                "TFTP: upload %s from %s:%s not stored, quota reached",
+                file_path,
+                self.host,
+                self.port,
+            )
+            self._remove_upload(file_path)
+            return
+        _data_fs_filename = sanitize_file_name(
+            "".join(file_path.split("/")[-1:]), self.host, self.port
+        )
+        logger.info("Opening {} for data_fs writing.".format(_data_fs_filename))
+        with self.data_fs.open(_data_fs_filename, "wb") as _data_file:
+            _data_file.write(content)
+
+    def _remove_upload(self, file_path):
+        try:
+            self.vfs.remove(file_path)
+        except (fs.errors.FSError, OSError) as e:
+            logger.debug("TFTP: could not remove %s: %s", file_path, e)

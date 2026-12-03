@@ -636,16 +636,16 @@ class TestFTPServer(unittest.TestCase):
 
     def test_stor_over_size_limit(self):
         # Uploads used to be buffered whole in memory, with no size limit.
-        config = self.ftp_server.handler.config
-        config.max_upload_size = 8192
-        stored_before = config.total_upload_bytes
+        quota = self.ftp_server.handler.config.upload_quota
+        quota.max_upload_size = 8192
+        stored_before = quota.total_upload_bytes
         self.client.timeout = 20
         self.client_init()
         with self.assertRaisesRegex(ftplib.error_perm, "^552"):
             self._stor_raw("too_big.bin", b"A" * (64 * 1024))
         self._assert_vfs_lock_free()
         self.assertNotIn("too_big.bin", self.vfs.listdir("/"))
-        self.assertEqual(config.total_upload_bytes, stored_before)
+        self.assertEqual(quota.total_upload_bytes, stored_before)
         suffix = "-" + slugify("too_big.bin")
         self.assertFalse(
             [n for n in self.data_fs.listdir("/") if n.endswith(suffix)],
@@ -654,13 +654,13 @@ class TestFTPServer(unittest.TestCase):
         # An upload of exactly the limit still succeeds.
         self.assertTrue(self._stor_raw("at_limit.bin", b"B" * 8192).startswith("226"))
         self.assertEqual(self.vfs.getsize("at_limit.bin"), 8192)
-        self.assertEqual(config.total_upload_bytes, stored_before + 8192)
+        self.assertEqual(quota.total_upload_bytes, stored_before + 8192)
         self.vfs.remove("at_limit.bin")
         self._remove_data_fs_upload("at_limit.bin")
 
     def test_stor_over_total_quota(self):
-        config = self.ftp_server.handler.config
-        config.total_upload_bytes = config.max_total_upload_size
+        quota = self.ftp_server.handler.config.upload_quota
+        quota.total_upload_bytes = quota.max_total_upload_size
         self.client.timeout = 10
         self.client_init()
         with self.assertRaisesRegex(ftplib.error_perm, "^552"):
@@ -671,8 +671,8 @@ class TestFTPServer(unittest.TestCase):
 
     def test_appe_over_size_limit(self):
         # The limit applies to the resulting file, not just the appended bytes.
-        config = self.ftp_server.handler.config
-        config.max_upload_size = 100
+        quota = self.ftp_server.handler.config.upload_quota
+        quota.max_upload_size = 100
         _file_name = "ftp_appe_limit.txt"
         with self.vfs.open(_file_name, mode="wb") as _server_file:
             _server_file.write(b"x" * 90)
@@ -684,6 +684,19 @@ class TestFTPServer(unittest.TestCase):
             self.assertEqual(self.vfs.getsize(_file_name), 90)
         finally:
             self.vfs.remove(_file_name)
+
+    def test_stor_file_count_limit(self):
+        # Empty uploads cost no bytes, but each one is a new data_fs file.
+        quota = self.ftp_server.handler.config.upload_quota
+        quota.max_upload_files = quota.total_upload_files + 1
+        self.client.timeout = 10
+        self.client_init()
+        self.client.storbinary("stor ftp_count_one.txt", io.BytesIO(b""))
+        with self.assertRaisesRegex(ftplib.error_perm, "^552"):
+            self.client.storbinary("stor ftp_count_two.txt", io.BytesIO(b""))
+        self.assertNotIn("ftp_count_two.txt", self.vfs.listdir("/"))
+        self.vfs.remove("ftp_count_one.txt")
+        self._remove_data_fs_upload("ftp_count_one.txt")
 
     def test_stor_empty_file(self):
         self.client.timeout = 10

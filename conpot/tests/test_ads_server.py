@@ -225,15 +225,35 @@ class TestAdsServer(unittest.TestCase):
     def _port(self):
         return self.ads_server.server.server_port
 
+    def _assert_connect_then_lost(self, timeout=4.0):
+        """Wait for NEW_CONNECTION followed by CONNECTION_LOST.
+
+        The server and the log queue are shared by the whole class. The test
+        before may close its socket just before it ends, so its
+        CONNECTION_LOST can arrive after drain_log_queue(). Skip such stale
+        events instead of requiring them to be first.
+        """
+        types = []
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                event = get_log_event(self.server_handle, timeout=0.5)
+            except TimeoutError:
+                continue
+            types.append(event["event_type"])
+            if (
+                "NEW_CONNECTION" in types
+                and "CONNECTION_LOST" in types[types.index("NEW_CONNECTION") :]
+            ):
+                return
+        self.fail("expected NEW_CONNECTION then CONNECTION_LOST, got {}".format(types))
+
     def test_connect_close_logs_session_events(self):
         drain_log_queue(self.server_handle)
         sock = socket.create_connection(("127.0.0.1", self._port()), timeout=2)
         sock.close()
         time.sleep(0.2)
-        new_event = get_log_event(self.server_handle, timeout=2)
-        self.assertEqual("NEW_CONNECTION", new_event["event_type"])
-        lost_event = get_log_event(self.server_handle, timeout=2)
-        self.assertEqual("CONNECTION_LOST", lost_event["event_type"])
+        self._assert_connect_then_lost()
 
     def test_read_device_info_from_template(self):
         drain_log_queue(self.server_handle)
@@ -287,10 +307,7 @@ class TestAdsServer(unittest.TestCase):
         finally:
             sock.close()
         time.sleep(0.3)
-        new_event = get_log_event(self.server_handle, timeout=2)
-        self.assertEqual("NEW_CONNECTION", new_event["event_type"])
-        lost_event = get_log_event(self.server_handle, timeout=2)
-        self.assertEqual("CONNECTION_LOST", lost_event["event_type"])
+        self._assert_connect_then_lost()
 
     def test_rst_peer_logs_connection_events(self):
         drain_log_queue(self.server_handle)
@@ -298,10 +315,7 @@ class TestAdsServer(unittest.TestCase):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         sock.close()
         time.sleep(0.3)
-        new_event = get_log_event(self.server_handle, timeout=2)
-        self.assertEqual("NEW_CONNECTION", new_event["event_type"])
-        lost_event = get_log_event(self.server_handle, timeout=2)
-        self.assertEqual("CONNECTION_LOST", lost_event["event_type"])
+        self._assert_connect_then_lost()
 
     def _discovery_port(self):
         return self.ads_server.discovery.server.server_port
