@@ -59,3 +59,25 @@ There is no change with the uid:gid:perms of the actual `'hacked.png'` file thou
 
 Another big advantage of this approach is : VFS is independent of the physical storage media it is located in. We are currently keeping the contents in '/tmp'. But in future if we want to replace this with somewhat better storage media(or location), we can simply detach the VFS - replace it with new storage media URL and it'll fit right in.
 
+
+Upload limits
+-------------
+
+FTP and TFTP keep a copy of every upload in the persistent ``data_fs``. Each
+protocol has its own quota (``conpot/core/upload_quota.py``) so that
+unauthenticated clients cannot fill the sensor's disk:
+
+* ``max_upload_size``: largest file in bytes one upload may produce
+  (default 16 MiB).
+* ``max_total_upload_size``: total bytes the uploads may store in ``data_fs``
+  (default 256 MiB).
+* ``max_upload_files``: total number of stored uploads (default 1000). Every
+  upload is a new file, so this also limits empty uploads.
+
+Set them in ``[ftp.ftp_vfs]`` of ``ftp.toml`` and in ``[tftp]`` of
+``tftp.toml``. Files that earlier runs left in ``data_fs`` count too. An FTP
+upload over a limit gets ``552``; a TFTP upload gets error 3 (disk full), and
+Conpot removes the partial file. The VFS copy of an upload is not counted
+separately: it cannot be bigger than the ``data_fs`` copy.
+
+Also keep ``data_fs`` and the logs on a volume with its own size limit.

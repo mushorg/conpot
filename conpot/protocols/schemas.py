@@ -9,6 +9,9 @@ tftp = Schema(
             "tftp_root_path": str,
             "add_src": str,
             "data_fs_subdir": str,
+            Optional("max_upload_size"): int,
+            Optional("max_total_upload_size"): int,
+            Optional("max_upload_files"): int,
         }
     }
 )

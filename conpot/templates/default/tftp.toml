@@ -5,3 +5,10 @@ port = 6969
 tftp_root_path = "/data/tftp/"
 add_src = ""
 data_fs_subdir = "tftp"
+# Largest file in bytes one upload (WRQ) may produce. Larger uploads are
+# stopped with TFTP error 3 (disk full) and removed.
+max_upload_size = 16777216
+# Total bytes uploads may store in data_fs (includes earlier runs).
+max_total_upload_size = 268435456
+# Total files uploads may store in data_fs (includes earlier runs).
+max_upload_files = 1000

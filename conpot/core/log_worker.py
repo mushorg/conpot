@@ -5,6 +5,7 @@
 # as published by the Free Software Foundation; either version 2
 # of the License, or (at your option) any later version.
 
+import ast
 import asyncio
 import json
 import logging
@@ -110,7 +111,7 @@ class LogWorker(object):
             config.getint("hpfriends", "port"),
             config.get("hpfriends", "ident"),
             config.get("hpfriends", "secret"),
-            eval(config.get("hpfriends", "channels")),
+            ast.literal_eval(config.get("hpfriends", "channels")),
         )
 
     def _create_syslog(self):

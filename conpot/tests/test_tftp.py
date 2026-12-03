@@ -3,8 +3,9 @@ import filecmp
 import gc
 import os
 import socket
+import tempfile
 import time
-from tftpy import TftpClient
+from tftpy import TftpClient, TftpException
 
 import conpot
 import conpot.core as conpot_core
@@ -123,3 +124,128 @@ class TestTFTPServer(unittest.TestCase):
         finally:
             gc.enable()
         self.assertFalse(os.path.exists("/tmp/conpot-tftp-poc"))
+
+    # Upload limits and multi-block transfers (#710).
+
+    def _source_file(self, size):
+        fd, path = tempfile.mkstemp()
+        with os.fdopen(fd, "wb") as f:
+            f.write(os.urandom(size))
+        self.addCleanup(os.remove, path)
+        return path
+
+    def _data_fs_uploads(self, needle):
+        _, data_fs = conpot_core.get_vfs("tftp")
+        return [name for name in data_fs.listdir("./") if needle in name]
+
+    def _wait_until(self, condition, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if condition():
+                return True
+            time.sleep(0.05)
+        return condition()
+
+    def test_multi_block_upload(self):
+        # 120 blocks of 512 bytes; only the first block used to be handled.
+        src = self._source_file(60 * 1024)
+        self.client.upload("multiblock.bin", src, timeout=5)
+        _, data_fs = conpot_core.get_vfs("tftp")
+        name = self._wait_uploaded(data_fs, needle="multiblock-bin")
+        self.addCleanup(data_fs.remove, name)
+        with open(src, "rb") as f:
+            self.assertEqual(data_fs.readbytes(name), f.read())
+
+    def test_multi_block_download(self):
+        vfs = self.tftp_server.vfs
+        payload = os.urandom(10 * 1024)
+        with vfs.open("bigdownload.bin", "wb") as f:
+            f.write(payload)
+        self.addCleanup(vfs.remove, "bigdownload.bin")
+        fd, dst = tempfile.mkstemp()
+        os.close(fd)
+        self.addCleanup(os.remove, dst)
+        self.client.download("bigdownload.bin", dst, timeout=5)
+        with open(dst, "rb") as f:
+            self.assertEqual(f.read(), payload)
+
+    def test_upload_over_size_limit_is_refused_and_removed(self):
+        quota = self.tftp_server.upload_quota
+        quota.max_upload_size = 2048
+        before = (quota.total_upload_bytes, quota.total_upload_files)
+        with self.assertRaises(TftpException):
+            self.client.upload("toobig.bin", self._source_file(8 * 1024), timeout=5)
+        vfs = self.tftp_server.vfs
+        self.assertTrue(
+            self._wait_until(lambda: not vfs.exists("toobig.bin")),
+            "partial upload left in the VFS",
+        )
+        self.assertEqual(self._data_fs_uploads("toobig-bin"), [])
+        self.assertEqual((quota.total_upload_bytes, quota.total_upload_files), before)
+
+    def test_upload_refused_when_quota_full_keeps_existing_file(self):
+        quota = self.tftp_server.upload_quota
+        vfs = self.tftp_server.vfs
+        with vfs.open("keep.bin", "wb") as f:
+            f.write(b"original")
+        self.addCleanup(vfs.remove, "keep.bin")
+        src = self._source_file(100)
+        for counter, limit in (
+            ("total_upload_bytes", "max_total_upload_size"),
+            ("total_upload_files", "max_upload_files"),
+        ):
+            saved = getattr(quota, counter)
+            setattr(quota, counter, getattr(quota, limit))
+            try:
+                with self.assertRaises(TftpException):
+                    self.client.upload("keep.bin", src, timeout=5)
+            finally:
+                setattr(quota, counter, saved)
+            time.sleep(0.2)
+            with vfs.open("keep.bin", "rb") as f:
+                self.assertEqual(f.read(), b"original", counter)
+        self.assertEqual(self._data_fs_uploads("keep-bin"), [])
+
+    def test_upload_file_count_limit(self):
+        quota = self.tftp_server.upload_quota
+        quota.max_upload_files = quota.total_upload_files + 1
+        src = self._source_file(100)
+        self.client.upload("countone.bin", src, timeout=5)
+        _, data_fs = conpot_core.get_vfs("tftp")
+        self.addCleanup(self.tftp_server.vfs.remove, "countone.bin")
+        name = self._wait_uploaded(data_fs, needle="countone-bin")
+        self.addCleanup(data_fs.remove, name)
+        with self.assertRaises(TftpException):
+            self.client.upload("counttwo.bin", src, timeout=5)
+        self.assertEqual(self._data_fs_uploads("counttwo-bin"), [])
+
+    def test_session_time_limit(self):
+        # conpot_protocol's wrapper forwards reads only; set on the server.
+        self.tftp_server.wrapped.MAX_SESSION_TIME = 0
+        with self.assertRaises(TftpException):
+            self.client.upload("slow.bin", self._source_file(4096), timeout=5)
+        vfs = self.tftp_server.vfs
+        self.assertTrue(self._wait_until(lambda: not vfs.exists("slow.bin")))
+
+    def test_abandoned_wrq_ends_after_one_timeout(self):
+        # A bare WRQ used to hold a worker for every retry once transfers
+        # looped; without any DATA it must give up after one timeout.
+        self.tftp_server.wrapped.timeout = 0.5
+        addr = (
+            self.tftp_server.server.server_host,
+            self.tftp_server.server.server_port,
+        )
+        client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        client.settimeout(2)
+        try:
+            client.sendto(b"\x00\x02abandoned.bin\x00octet\x00", addr)
+            ack, _ = client.recvfrom(516)
+        finally:
+            client.close()
+        self.assertEqual(ack[:4], b"\x00\x04\x00\x00")
+        started = time.monotonic()
+        self.assertTrue(
+            self._wait_until(lambda: self.tftp_server._active_sessions == 0, 3.0)
+        )
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertFalse(self.tftp_server.vfs.exists("abandoned.bin"))

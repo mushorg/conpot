@@ -19,13 +19,14 @@ import logging
 
 from crc16.crc16pure import crc16xmodem
 
+from conpot.protocols.proxy.proxy import ProxyDecoder
 from conpot.utils.networking import chr_py3
 from . import kamstrup_constants
 
 logger = logging.getLogger(__name__)
 
 
-class Decoder382(object):
+class Decoder382(ProxyDecoder):
     REGISTERS = {
         0x01: "Energy in",
         0x02: "Energy out",
