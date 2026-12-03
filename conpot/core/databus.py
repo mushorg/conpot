@@ -11,10 +11,12 @@ import logging
 import inspect
 import threading
 
-# this is needed because we use it in template value expressions.
-import random  # noqa: F401
+from conpot.utils.safe_eval import load_allowed_class, safe_eval
 
 logger = logging.getLogger(__name__)
+
+# Packages a template's ``{ function = "module.Class" }`` may name (#709).
+ALLOWED_FUNCTION_PREFIXES = ("conpot.emulators.",)
 
 
 class Databus(object):
@@ -85,17 +87,19 @@ class Databus(object):
             assert key not in self._data
             logger.debug("Initializing %s with %s", key, value)
             if isinstance(value, dict):
+                # Templates are often shared or downloaded: never run
+                # arbitrary code from them (#709).
                 if "function" in value:
-                    namespace, _classname = value["function"].rsplit(".", 1)
-                    module = __import__(namespace, fromlist=[_classname])
-                    _class = getattr(module, _classname)
+                    _class = load_allowed_class(
+                        value["function"], ALLOWED_FUNCTION_PREFIXES
+                    )
                     params = value.get("params")
                     if params is not None:
                         self.set_value(key, _class(*(tuple(params))))
                     else:
                         self.set_value(key, _class())
                 elif "value" in value:
-                    self.set_value(key, eval(value["value"]))
+                    self.set_value(key, safe_eval(value["value"]))
                 else:
                     raise Exception(
                         "Unknown databus mapping for {0}: {1}".format(key, value)

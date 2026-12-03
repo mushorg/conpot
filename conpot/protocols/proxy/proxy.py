@@ -26,6 +26,7 @@ import time
 
 import conpot.core as conpot_core
 from conpot.utils.asyncio_serve import serve_tcp_sync_handler
+from conpot.utils.safe_eval import load_allowed_class
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,8 @@ DEFAULT_TIMEOUT = 5
 # Close a proxied connection when neither side has sent data for this long.
 DEFAULT_IDLE_TIMEOUT = 300
 RECV_SIZE = 4096
+# Packages a template's proxy ``decoder`` path may name (#709).
+ALLOWED_DECODER_PREFIXES = ("conpot.protocols.",)
 
 
 class ProxyDecoder(abc.ABC):
@@ -86,16 +89,11 @@ class Proxy(object):
                 certfile=self.certfile, keyfile=self.keyfile
             )
         if decoder:
-            try:
-                namespace, _classname = decoder.rsplit(".", 1)
-                module = __import__(namespace, fromlist=[_classname])
-                _class = getattr(module, _classname)
-                self.decoder = _class()
-                assert isinstance(self.decoder, ProxyDecoder)
-            except AssertionError:
-                logger.fatal(
-                    "Invalid decoder: decoder must be an instance of ProxyDecoder."
-                )
+            # The decoder path comes from the template: only load
+            # ProxyDecoder subclasses that ship with conpot (#709).
+            self.decoder = load_allowed_class(
+                decoder, ALLOWED_DECODER_PREFIXES, ProxyDecoder
+            )()
         else:
             self.decoder = None
 

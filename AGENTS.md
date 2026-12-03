@@ -35,7 +35,7 @@ uv run conpot --template default -f
 - Protocol servers use `@conpot_protocol` from `conpot.core.protocol_wrapper`. Typical shape: `__init__(template, template_directory, args)`, `handle(sock, addr)`, `async def start(host, port)`, `stop()`. `start()` should set `_ready` / `_stop` `asyncio.Event`s and wait on `_stop`.
 - Record attacker activity via `conpot.core.get_session(...)` then `session.add_event(...)`.
 - Templates: `templates/<name>/template.toml` (databus + metadata) and `templates/<name>/<protocol>.toml`, validated with the `schema` package (`conpot/templates/validate.py`, `conpot/protocols/schemas.py`). Startup passes a **dict** into each protocol server. Keep per-protocol subdirs only for auxiliary files (e.g. `http/htdocs`). Prefer databus for shared state.
-- Databus TOML mappings: plain scalars are stored as-is; use `{ value = "..." }` for eval'd expressions; use `{ function = "module.Class" [, params = [...]] }` for emulators.
+- Databus TOML mappings: plain scalars are stored as-is; use `{ value = "..." }` for expressions in the restricted subset of `conpot/utils/safe_eval.py` (no arbitrary `eval`); use `{ function = "module.Class" [, params = [...]] }` for emulators under `conpot.emulators` only.
 - Style: PEP8, 4 spaces, no one-line conditionals. Run Black before claiming work done.
 - Match neighboring protocol and test style when editing.
 
