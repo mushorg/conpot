@@ -206,7 +206,7 @@ class GooseServer(object):
         )
         await self._ready.wait()
 
-        join_host = "0.0.0.0" if host in ("0.0.0.0", "") else host
+        join_host = "0.0.0.0" if host in ("0.0.0.0", "", "::") else host
         self._maybe_join_multicast(join_host)
 
         self._publish_task = asyncio.create_task(

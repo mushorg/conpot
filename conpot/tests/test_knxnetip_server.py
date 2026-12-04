@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import socket
 import struct
 import unittest
@@ -156,3 +157,62 @@ class TestKnxnetipServer(unittest.TestCase):
         # No session events for non-KNXnet/IP traffic.
         with self.assertRaises(Exception):
             get_log_event(self.server_handle, timeout=0.5)
+
+
+def _ipv6_loopback_available():
+    if not socket.has_ipv6:
+        return False
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as s:
+            s.bind(("::1", 0))
+    except OSError:
+        return False
+    return True
+
+
+@pytest.fixture(scope="class")
+def knxnetip_dual_stack_server(request):
+    server, handle = spawn_test_server(
+        KnxnetipServer, "knxnetip", "knxnetip", host="::"
+    )
+    request.cls.knxnetip_server = server
+    request.cls.server_handle = handle
+    yield
+    teardown_test_server(server, handle)
+
+
+@unittest.skipUnless(_ipv6_loopback_available(), "IPv6 loopback not available")
+@pytest.mark.usefixtures("knxnetip_dual_stack_server")
+class TestKnxnetipDualStack(unittest.TestCase):
+    def _port(self):
+        return self.knxnetip_server.server.server_port
+
+    def test_ipv4_client_gets_ipv4_control_endpoint(self):
+        drain_log_queue(self.server_handle)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(2.0)
+            sock.sendto(_search_request(port=self._port()), ("127.0.0.1", self._port()))
+            response, _addr = sock.recvfrom(1024)
+        parsed = knxip.unpack_header(response)
+        self.assertEqual(parsed["service_type"], knxip.SERVICE_SEARCH_RESPONSE)
+        hpai_ip = response[knxip.HEADER_SIZE + 2 : knxip.HEADER_SIZE + 6]
+        self.assertEqual(hpai_ip, socket.inet_aton("127.0.0.1"))
+        new_event = get_log_event(self.server_handle, timeout=2)
+        self.assertEqual(new_event["src_ip"], "127.0.0.1")
+
+    def test_ipv6_client_is_ignored(self):
+        drain_log_queue(self.server_handle)
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(0.3)
+            sock.sendto(_search_request(port=self._port()), ("::1", self._port()))
+            with self.assertRaises(socket.timeout):
+                sock.recvfrom(1024)
+        with self.assertRaises(Exception):
+            get_log_event(self.server_handle, timeout=0.5)
+
+
+class TestKnxnetipIpv6Host(unittest.TestCase):
+    def test_ipv6_only_host_is_refused(self):
+        server = KnxnetipServer(template={}, template_directory=None, args=None)
+        with self.assertRaises(ValueError):
+            asyncio.run(server.start("::1", 0))

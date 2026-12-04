@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 import filecmp
 import gc
@@ -249,3 +250,15 @@ class TestTFTPServer(unittest.TestCase):
         )
         self.assertLess(time.monotonic() - started, 1.5)
         self.assertFalse(self.tftp_server.vfs.exists("abandoned.bin"))
+
+    def test_ipv6_only_host_is_refused(self):
+        with self.assertRaises(ValueError):
+            asyncio.run(self.tftp_server.start("::1", 0))
+
+    def test_ipv6_peer_is_ignored(self):
+        result = self.tftp_server.handle(
+            b"\x00\x02ipv6.bin\x00octet\x00", ("2001:db8::5", 4000)
+        )
+        self.assertIsNone(result)
+        self.assertEqual(self.tftp_server._active_sessions, 0)
+        self.assertFalse(self.tftp_server.vfs.exists("ipv6.bin"))

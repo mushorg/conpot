@@ -128,7 +128,9 @@ def spawn_startable_task(instance, *args, **kwargs):
     return handle
 
 
-def spawn_test_server(server_class, template, protocol, args=None, port=0):
+def spawn_test_server(
+    server_class, template, protocol, args=None, port=0, host="127.0.0.1"
+):
     conpot_dir = os.path.dirname(conpot.__file__)
 
     template_dir = f"{conpot_dir}/templates/{template}"
@@ -154,7 +156,7 @@ def spawn_test_server(server_class, template, protocol, args=None, port=0):
 
     async def _serve():
         serve_task_ref["task"] = asyncio.current_task()
-        await server.start("127.0.0.1", port)
+        await server.start(host, port)
 
     loop_ready = threading.Event()
 

@@ -17,7 +17,10 @@ from bacpypes3.pdu import Address, PDU
 
 def peer_address(address):
     """Build a bacpypes3 address from a (host, port) tuple."""
-    return Address("{0}:{1}".format(address[0], address[1]))
+    host = str(address[0]).split("%", 1)[0]
+    if ":" in host:
+        host = "[{0}]".format(host)
+    return Address("{0}:{1}".format(host, address[1]))
 
 
 def _prepare_apdu(apdu):

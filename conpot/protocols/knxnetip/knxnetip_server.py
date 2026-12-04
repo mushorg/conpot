@@ -27,7 +27,7 @@ import struct
 import conpot.core as conpot_core
 from conpot.core.protocol_wrapper import conpot_protocol
 from conpot.protocols.knxnetip import knxip_codec as knxip
-from conpot.utils.asyncio_serve import serve_udp_datagram
+from conpot.utils.asyncio_serve import address_family, serve_udp_datagram
 from conpot.utils.networking import get_interface_ip
 
 logger = logging.getLogger(__name__)
@@ -61,6 +61,12 @@ class KnxnetipServer(object):
         return host, int(self.server.server_port)
 
     def handle(self, data, address):
+        if address_family(address[0]) == socket.AF_INET6:
+            logger.debug(
+                "Ignoring datagram from IPv6 peer %s, KNXnet/IP is IPv4 only",
+                address[0],
+            )
+            return
         if not data or len(data) < knxip.HEADER_SIZE:
             logger.debug(
                 "Ignoring short datagram from %s:%d (%d bytes)",
@@ -154,6 +160,11 @@ class KnxnetipServer(object):
             logger.exception("Failed to join multicast group %s", group)
 
     async def start(self, host, port):
+        if address_family(host) == socket.AF_INET6 and host != "::":
+            raise ValueError(
+                f"KNXnet/IP carries IPv4 addresses (HPAI) and cannot listen on {host}, "
+                "use 0.0.0.0 or :: instead"
+            )
         self._stop = asyncio.Event()
         self._ready = asyncio.Event()
         logger.info("KNXnet/IP server starting on: %s", (host, port))
@@ -172,7 +183,7 @@ class KnxnetipServer(object):
         )
         await self._ready.wait()
 
-        join_host = "0.0.0.0" if host in ("0.0.0.0", "") else host
+        join_host = "0.0.0.0" if host in ("0.0.0.0", "", "::") else host
         self._maybe_join_multicast(join_host)
 
         try:
