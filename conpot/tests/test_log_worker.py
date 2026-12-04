@@ -7,7 +7,9 @@
 
 import asyncio
 import configparser
+import contextlib
 import json
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import logging
@@ -324,3 +326,45 @@ def test_stop_ends_the_worker_during_restart_backoff():
         await asyncio.wait_for(task, timeout=2)
 
     asyncio.run(run())
+
+
+def test_start_writes_events_to_sqlite_sink(tmp_path, monkeypatch):
+    """Events dispatched through LogWorker.start() reach the database (#711)."""
+    monkeypatch.chdir(tmp_path)
+    worker = _worker_with(
+        _config(sensorid="sqlite-1", extra="[sqlite]\nenabled = True\n")
+    )
+    assert worker.sqlite_logger is not None
+    worker._process_sessions = lambda: None
+    db_file = str(tmp_path / "logs" / "conpot.db")
+    events = [
+        {"session_id": "s{}".format(i), "protocol": "modbus", "event_type": "REQUEST"}
+        for i in range(3)
+    ]
+
+    def row_count():
+        with contextlib.closing(sqlite3.connect(db_file)) as conn:
+            return conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+
+    async def run():
+        task = asyncio.create_task(worker.start())
+        for event in events:
+            await worker.log_queue.put(event)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10
+        while loop.time() < deadline and row_count() < len(events):
+            await asyncio.sleep(0.02)
+        worker.stop()
+        await asyncio.wait_for(task, timeout=5)
+
+    try:
+        asyncio.run(run())
+    finally:
+        worker.sqlite_logger.close()
+
+    with contextlib.closing(sqlite3.connect(db_file)) as conn:
+        rows = conn.execute(
+            "SELECT session, event_json FROM events ORDER BY id"
+        ).fetchall()
+    assert [row[0] for row in rows] == ["s0", "s1", "s2"]
+    assert json.loads(rows[0][1])["sensorid"] == "sqlite-1"
