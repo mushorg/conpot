@@ -25,7 +25,11 @@ from conpot.core.templates import (
     resolve_template_directory,
 )
 from conpot.utils import ext_ip
-from conpot.utils.logging import setup_logging
+from conpot.utils.logging import (
+    DEFAULT_LOG_BACKUP_COUNT,
+    DEFAULT_LOG_MAX_BYTES,
+    setup_logging,
+)
 
 logger = logging.getLogger()
 package_directory = os.path.dirname(os.path.abspath(conpot.__file__))
@@ -189,6 +193,18 @@ def main():
         "-l", "--logfile", help="The logfile to use", default="conpot.log"
     )
     parser.add_argument(
+        "--log-max-bytes",
+        type=int,
+        default=DEFAULT_LOG_MAX_BYTES,
+        help="Rotate the logfile at this size in bytes (0 disables rotation).",
+    )
+    parser.add_argument(
+        "--log-backup-count",
+        type=int,
+        default=DEFAULT_LOG_BACKUP_COUNT,
+        help="Number of rotated logfiles to keep.",
+    )
+    parser.add_argument(
         "-m", "--mibcache", help="Cache directory for compiled PySNMP MIB files"
     )
     parser.add_argument(
@@ -205,7 +221,9 @@ def main():
     )
     args = parser.parse_args()
 
-    setup_logging(args.logfile, args.verbose)
+    if args.log_max_bytes < 0 or args.log_backup_count < 0:
+        parser.error("--log-max-bytes and --log-backup-count must not be negative")
+    setup_logging(args.logfile, args.verbose, args.log_max_bytes, args.log_backup_count)
 
     core_interface.config = ConfigParser(os.environ)
     config = core_interface.config
