@@ -1,3 +1,4 @@
+import ipaddress
 import socket
 from datetime import datetime
 
@@ -38,8 +39,14 @@ def str_to_bytes(x):
 
 def get_interface_ip(destination_ip: str):
     # returns interface ip from socket in case direct udp socket access not possible
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.connect((destination_ip, 80))
-    socket_ip = s.getsockname()[0]
-    s.close()
-    return socket_ip
+    try:
+        family = (
+            socket.AF_INET6
+            if ipaddress.ip_address(destination_ip).version == 6
+            else socket.AF_INET
+        )
+    except ValueError:
+        family = socket.AF_INET
+    with socket.socket(family, socket.SOCK_DGRAM) as s:
+        s.connect((destination_ip, 80))
+        return s.getsockname()[0]

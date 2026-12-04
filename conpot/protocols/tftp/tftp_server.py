@@ -21,6 +21,7 @@
 import asyncio
 import os
 import logging
+import socket
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -30,7 +31,7 @@ import conpot.core as conpot_core
 from conpot.core.upload_quota import UploadQuota
 from conpot.protocols.tftp import tftp_handler
 from conpot.core.protocol_wrapper import conpot_protocol
-from conpot.utils.asyncio_serve import serve_udp_datagram
+from conpot.utils.asyncio_serve import address_family, serve_udp_datagram
 from conpot.utils.networking import get_interface_ip
 
 logger = logging.getLogger(__name__)
@@ -210,6 +211,12 @@ class TftpServer(object):
                 context.state.resendLast()
 
     def handle(self, buffer, client_addr):
+        if address_family(client_addr[0]) == socket.AF_INET6:
+            logger.debug(
+                "Ignoring datagram from IPv6 peer %s, TFTP transfers are IPv4 only",
+                client_addr[0],
+            )
+            return None
         # tftpy cycle() blocks on a TID socket; run it off the event loop.
         # serve_udp_datagram schedules returned coroutines on the loop.
         try:
@@ -240,6 +247,11 @@ class TftpServer(object):
             self._active_sessions -= 1
 
     async def start(self, host, port):
+        if address_family(host) == socket.AF_INET6 and host != "::":
+            raise ValueError(
+                f"TFTP transfers are IPv4 only (tftpy) and cannot listen on {host}, "
+                "use 0.0.0.0 or :: instead"
+            )
         self._stop = asyncio.Event()
         self._ready = asyncio.Event()
         logger.info("Starting TFTP server at {}".format((host, port)))

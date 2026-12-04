@@ -39,7 +39,11 @@ from bacpypes3.primitivedata import ObjectIdentifier, ObjectType, Real
 
 from conpot.protocols.bacnet import bacnet_server
 from conpot.protocols.bacnet.bacnet_app import BACnetApp
-from conpot.protocols.bacnet.bacnet_ip import decode_bacnet_ip, encode_bacnet_ip
+from conpot.protocols.bacnet.bacnet_ip import (
+    decode_bacnet_ip,
+    encode_bacnet_ip,
+    peer_address,
+)
 from conpot.utils.server_tasks import spawn_test_server, teardown_test_server
 
 
@@ -202,3 +206,53 @@ class TestBACnetTemplate(unittest.TestCase):
         self.assertEqual(str(binary.objectName), "BI 01")
         door = app.objectIdentifier[ObjectIdentifier(("access-door", 16))]
         self.assertEqual(str(door.objectName), "Door 01")
+
+
+def _ipv6_loopback_available():
+    if not socket.has_ipv6:
+        return False
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as s:
+            s.bind(("::1", 0))
+    except OSError:
+        return False
+    return True
+
+
+class TestBacnetPeerAddress(unittest.TestCase):
+    def test_ipv4_peer(self):
+        self.assertEqual(str(peer_address(("192.0.2.7", 47808))), "192.0.2.7")
+
+    def test_ipv6_peer(self):
+        self.assertEqual(str(peer_address(("2001:db8::5", 47808))), "[2001:db8::5]")
+
+    def test_ipv6_peer_with_scope(self):
+        self.assertEqual(str(peer_address(("fe80::5%3", 47808))), "[fe80::5]")
+
+
+@unittest.skipUnless(_ipv6_loopback_available(), "IPv6 loopback not available")
+class TestBacnetDualStack(unittest.TestCase):
+    def setUp(self):
+        self.bacnet_server, self.handle = spawn_test_server(
+            bacnet_server.BacnetServer, "default", "bacnet", host="::"
+        )
+        self.port = self.bacnet_server.port
+
+    def tearDown(self):
+        teardown_test_server(self.bacnet_server, self.handle)
+
+    def _query(self, family, host):
+        with socket.socket(family, socket.SOCK_DGRAM) as s:
+            s.settimeout(2)
+            s.sendto(nmap_read_property_query(0x78), (host, self.port))
+            return s.recvfrom(1024)[0]
+
+    def test_ipv4_client_gets_answer(self):
+        response = self._query(socket.AF_INET, "127.0.0.1")
+        self.assertEqual(response[0], 0x81)
+        self.assertEqual(response[6] & 0xF0, 0x30)
+
+    def test_ipv6_client_gets_answer(self):
+        response = self._query(socket.AF_INET6, "::1")
+        self.assertEqual(response[0], 0x81)
+        self.assertEqual(response[6] & 0xF0, 0x30)

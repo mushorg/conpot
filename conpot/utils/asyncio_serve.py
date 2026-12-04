@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import ipaddress
 import logging
 import socket
 from concurrent.futures import ThreadPoolExecutor
@@ -39,6 +40,62 @@ DEFAULT_MAX_CONNECTIONS = 64
 DEFAULT_MAX_CONNECTION_TIME = 600.0
 # Minimum seconds between "connection limit reached" warnings per listener.
 _LIMIT_WARNING_INTERVAL = 60.0
+
+
+def address_family(host: str) -> socket.AddressFamily:
+    try:
+        ipaddress.IPv6Address(host)
+    except ValueError:
+        return socket.AF_INET
+    return socket.AF_INET6
+
+
+def _new_socket(host: str, sock_type: socket.SocketKind) -> socket.socket:
+    family = address_family(host)
+    sock = socket.socket(family, sock_type)
+    if family == socket.AF_INET6 and ipaddress.IPv6Address(host).is_unspecified:
+        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    return sock
+
+
+def normalize_peer(addr):
+    if not isinstance(addr, tuple) or len(addr) < 2:
+        return addr
+    host, port = addr[0], addr[1]
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return addr
+    if ip.version == 6:
+        if ip.ipv4_mapped is not None:
+            return (str(ip.ipv4_mapped), port)
+        if len(addr) > 3 and addr[3] and "%" not in host:
+            return (f"{host}%{addr[3]}", port)
+    return (host, port)
+
+
+def _reply_addr(sock: socket.socket, addr):
+    if sock.family != socket.AF_INET6:
+        return addr
+    try:
+        ip = ipaddress.ip_address(addr[0])
+    except ValueError, TypeError, IndexError:
+        return addr
+    if ip.version == 4:
+        return ("::ffff:" + str(ip), addr[1])
+    return addr
+
+
+class _ReplySocket:
+    def __init__(self, sock: socket.socket):
+        self._sock = sock
+
+    def sendto(self, data, *args):
+        *flags, addr = args
+        return self._sock.sendto(data, *flags, _reply_addr(self._sock, addr))
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
 
 
 def _set_listener_addrs(server_obj, host: str, port: int) -> None:
@@ -97,7 +154,7 @@ async def serve_tcp_sync_handler(
 
     loop = asyncio.get_running_loop()
 
-    listen_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listen_sock = _new_socket(host, socket.SOCK_STREAM)
     listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listen_sock.bind((host, port))
     listen_sock.listen(100)
@@ -217,6 +274,7 @@ async def serve_tcp_sync_handler(
         except Exception:
             logger.exception("%s accept loop crashed; listener is dead", name)
             raise
+        peer = normalize_peer(peer)
         task = asyncio.create_task(_run_handler(conn, peer), name=f"{name}-client")
         client_tasks.add(task)
         expiry = None
@@ -315,6 +373,7 @@ class _DatagramProtocol(asyncio.DatagramProtocol):
         self.transport = transport
 
     def datagram_received(self, data: bytes, addr):
+        addr = normalize_peer(addr)
         try:
             result = self.handler_obj.handle(data, addr)
             if asyncio.iscoroutine(result):
@@ -331,6 +390,9 @@ class _DatagramProtocol(asyncio.DatagramProtocol):
 
     def sendto(self, data: bytes, addr):
         if self.transport is not None:
+            sock = self.transport.get_extra_info("socket")
+            if sock is not None:
+                addr = _reply_addr(sock, addr)
             self.transport.sendto(data, addr)
 
 
@@ -354,7 +416,7 @@ async def serve_udp_datagram(
     protocol = _DatagramProtocol(handler_obj, loop)
 
     # Exclusive bind for BACnet-style scanners (see bacnet_server comments).
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock = _new_socket(host, socket.SOCK_DGRAM)
     if reuse_address:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     else:
@@ -371,10 +433,10 @@ async def serve_udp_datagram(
         def __init__(self):
             self.server_host = bound_host
             self.server_port = bound_port
-            self.socket = sock
+            self.socket = sock if sock.family != socket.AF_INET6 else _ReplySocket(sock)
 
         def sendto(self, data, addr):
-            transport.sendto(data, addr)
+            transport.sendto(data, _reply_addr(sock, addr))
 
     facade = _ServerFacade()
     handler_obj.server = facade
