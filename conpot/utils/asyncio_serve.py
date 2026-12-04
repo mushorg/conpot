@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import ipaddress
 import logging
 import socket
 from concurrent.futures import ThreadPoolExecutor
@@ -39,6 +40,22 @@ DEFAULT_MAX_CONNECTIONS = 64
 DEFAULT_MAX_CONNECTION_TIME = 600.0
 # Minimum seconds between "connection limit reached" warnings per listener.
 _LIMIT_WARNING_INTERVAL = 60.0
+
+
+def address_family(host: str) -> socket.AddressFamily:
+    try:
+        ipaddress.IPv6Address(host)
+    except ValueError:
+        return socket.AF_INET
+    return socket.AF_INET6
+
+
+def _new_socket(host: str, sock_type: socket.SocketKind) -> socket.socket:
+    family = address_family(host)
+    sock = socket.socket(family, sock_type)
+    if family == socket.AF_INET6 and ipaddress.IPv6Address(host).is_unspecified:
+        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    return sock
 
 
 def _set_listener_addrs(server_obj, host: str, port: int) -> None:
@@ -97,7 +114,7 @@ async def serve_tcp_sync_handler(
 
     loop = asyncio.get_running_loop()
 
-    listen_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listen_sock = _new_socket(host, socket.SOCK_STREAM)
     listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listen_sock.bind((host, port))
     listen_sock.listen(100)
@@ -354,7 +371,7 @@ async def serve_udp_datagram(
     protocol = _DatagramProtocol(handler_obj, loop)
 
     # Exclusive bind for BACnet-style scanners (see bacnet_server comments).
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock = _new_socket(host, socket.SOCK_DGRAM)
     if reuse_address:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     else:

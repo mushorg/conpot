@@ -367,3 +367,104 @@ class TestConnectionTimeLimit(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             asyncio.run(main())
+
+
+def _ipv6_loopback_available():
+    if not socket.has_ipv6:
+        return False
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+            s.bind(("::1", 0))
+    except OSError:
+        return False
+    return True
+
+
+class TestAddressFamily(unittest.TestCase):
+    def test_family_from_host(self):
+        self.assertEqual(asyncio_serve.address_family("0.0.0.0"), socket.AF_INET)
+        self.assertEqual(asyncio_serve.address_family("127.0.0.1"), socket.AF_INET)
+        self.assertEqual(asyncio_serve.address_family(""), socket.AF_INET)
+        self.assertEqual(asyncio_serve.address_family("localhost"), socket.AF_INET)
+        self.assertEqual(asyncio_serve.address_family("::"), socket.AF_INET6)
+        self.assertEqual(asyncio_serve.address_family("::1"), socket.AF_INET6)
+        self.assertEqual(asyncio_serve.address_family("2001:db8::10"), socket.AF_INET6)
+
+
+async def _wait_ready(task, ready):
+    waiter = asyncio.ensure_future(ready.wait())
+    done, _pending = await asyncio.wait(
+        {task, waiter}, timeout=5, return_when=asyncio.FIRST_COMPLETED
+    )
+    waiter.cancel()
+    if task in done:
+        task.result()
+    if not ready.is_set():
+        raise TimeoutError("server did not start")
+
+
+@unittest.skipUnless(_ipv6_loopback_available(), "IPv6 loopback not available")
+class TestIPv6Listeners(unittest.TestCase):
+    def _tcp_connect(self, host, connect_host):
+        async def main():
+            stop = asyncio.Event()
+            ready = asyncio.Event()
+            handler = RecordingHandler()
+            task = asyncio.create_task(
+                serve_tcp_sync_handler(
+                    host,
+                    0,
+                    handler,
+                    stop_event=stop,
+                    ready_event=ready,
+                    name="TestServer",
+                )
+            )
+            await _wait_ready(task, ready)
+            await asyncio.to_thread(
+                lambda: socket.create_connection(
+                    (connect_host, handler.server_port), timeout=2
+                ).close()
+            )
+            handled = await asyncio.to_thread(handler.handled.wait, 2)
+            stop.set()
+            await task
+            return handler, handled
+
+        return asyncio.run(main())
+
+    def test_tcp_ipv6_literal(self):
+        handler, handled = self._tcp_connect("::1", "::1")
+        self.assertTrue(handled)
+        self.assertEqual(handler.server_host, "::1")
+
+    def test_tcp_unspecified_ipv6_accepts_ipv4(self):
+        _handler, handled = self._tcp_connect("::", "127.0.0.1")
+        self.assertTrue(handled)
+
+    def test_udp_ipv6_literal(self):
+        async def main():
+            stop = asyncio.Event()
+            ready = asyncio.Event()
+            handler = RecordingHandler()
+            task = asyncio.create_task(
+                asyncio_serve.serve_udp_datagram(
+                    "::1",
+                    0,
+                    handler,
+                    stop_event=stop,
+                    ready_event=ready,
+                    name="TestUDP",
+                )
+            )
+            await _wait_ready(task, ready)
+            with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as client:
+                client.sendto(b"ping", ("::1", handler.server_port))
+            handled = await asyncio.to_thread(handler.handled.wait, 2)
+            stop.set()
+            await task
+            return handler, handled
+
+        handler, handled = asyncio.run(main())
+        self.assertTrue(handled)
+        self.assertEqual(handler.server_host, "::1")
