@@ -106,7 +106,7 @@ class VirtualFS(object):
         owner_uid=0,
         group_gid=0,
         perms=0o755,
-    ) -> (SubAbstractFS, subfs.SubFS):
+    ) -> tuple[SubAbstractFS, subfs.SubFS]:
         """
         Method that would be used by protocols to initialize vfs. May be called by each protocol individually. This
         creates a chroot jail sub file system env which makes easier handling. It also creates a data_fs sub file system
