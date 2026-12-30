@@ -41,6 +41,33 @@ def _bounded_bytearray(*args):
     return bytearray(*args)
 
 
+def _bounded_mult(left, right):
+    # Sequence repetition makes a huge value from short input, like
+    # range() and bytearray() above, so it gets the same bound.
+    for sequence, count in ((left, right), (right, left)):
+        if isinstance(sequence, (str, bytes, bytearray, list, tuple)) and isinstance(
+            count, int
+        ):
+            if count > 0 and len(sequence) * count > MAX_SEQUENCE_LENGTH:
+                raise ValueError("sequence longer than {}".format(MAX_SEQUENCE_LENGTH))
+    return left * right
+
+
+class _BoundMultiplication(ast.NodeTransformer):
+    def visit_BinOp(self, node):
+        self.generic_visit(node)
+        if isinstance(node.op, ast.Mult):
+            return ast.copy_location(
+                ast.Call(
+                    func=ast.Name(id="_bounded_mult", ctx=ast.Load()),
+                    args=[node.left, node.right],
+                    keywords=[],
+                ),
+                node,
+            )
+        return node
+
+
 _CALLABLES = {
     "abs": abs,
     "bool": bool,
@@ -62,7 +89,12 @@ _ATTRIBUTES = {
     "random": frozenset({"randint", "uniform", "random", "choice"}),
     "time": frozenset({"time", "strftime", "localtime", "gmtime"}),
 }
-_GLOBALS = {"__builtins__": {}, **_CALLABLES, **_MODULES}
+_GLOBALS = {
+    "__builtins__": {},
+    "_bounded_mult": _bounded_mult,
+    **_CALLABLES,
+    **_MODULES,
+}
 
 # No Pow or shifts: they make huge integers from short input.
 _ALLOWED_NODES = (
@@ -161,6 +193,8 @@ def _compile(expression):
     except SyntaxError as e:
         _reject(expression, e.msg)
     _validate(tree, expression)
+    tree = _BoundMultiplication().visit(tree)
+    ast.fix_missing_locations(tree)
     return compile(tree, "<template expression>", "eval")
 
 
