@@ -77,6 +77,9 @@ def test_expression_results():
     assert 50.0 <= safe_eval("round(random.uniform(50.0, 59.99), 2)") <= 59.99
     assert len(safe_eval("time.strftime('%H:%M:%S', time.localtime())")) == 8
     assert safe_eval("1 if 2 > 1 else 0") == 1
+    assert safe_eval("2 * 3") == 6
+    assert safe_eval("'ab' * 3") == "ababab"
+    assert safe_eval("[0] * 3") == [0, 0, 0]
 
 
 @pytest.mark.parametrize(
@@ -116,6 +119,9 @@ def test_unsafe_expressions_are_rejected(expression):
     [
         "[0 for b in range(0, {})]".format(MAX_SEQUENCE_LENGTH + 1),
         "bytearray({})".format(MAX_SEQUENCE_LENGTH + 1),
+        "[0] * {}".format(MAX_SEQUENCE_LENGTH + 1),
+        "'a' * {}".format(MAX_SEQUENCE_LENGTH + 1),
+        "{} * 'ab'".format(MAX_SEQUENCE_LENGTH),
     ],
 )
 def test_sequence_size_is_bounded(expression):
